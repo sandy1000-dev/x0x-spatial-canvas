@@ -1516,7 +1516,9 @@ class X0xLiveClient {
           if (frame.type === "message" || frame.topic) {
             const rawPayload = frame.payload || frame.data?.payload;
             const topic = frame.topic || frame.data?.topic;
-            const sender = frame.origin || frame.sender || frame.agent_id || frame.data?.origin;
+            // `origin` is set by x0xd to the publisher's agent ID. It is the only identity we trust;
+            // anything inside the payload (agentId, name, role) is just a claim by the sender.
+            const sender = frame.origin || frame.data?.origin || null;
             if (rawPayload && this.onGossip) {
               const decoded = JSON.parse(b64ToUtf8(rawPayload));
               this.onGossip(topic, decoded, sender);
@@ -1612,6 +1614,16 @@ class MockDaemonClient {
     const g = this._loadGroups().find(x => x.group_id === groupId);
     return { ok: true, members: g?.members || [] };
   }
+  // Mock tabs share every mock group: make sure this tab is listed as an active member,
+  // so membership checks on gossip behave like a real joined group.
+  async ensureMember(groupId) {
+    const groups = this._loadGroups();
+    const g = groups.find(x => x.group_id === groupId);
+    if (g && !g.members.find(m => m.agent_id === this.agentId)) {
+      g.members.push({ agent_id: this.agentId, display_name: this.displayName, role: "member", state: "active" });
+      this._saveGroups(groups);
+    }
+  }
   async openGroupStore(groupId, storeName = "spatial-canvas-v1") {
     const id = `mock/group/${groupId}/kv/${storeName}`;
     return { ok: true, id, store_id: storeName, group_id: groupId, topic: id };
@@ -1691,7 +1703,9 @@ const app = {
   linkMode: false,
   linkSourceId: null,
   editingEdge: null,
-  remotePeers: new Map(),   // agentId -> { name, color, role, lastSeen, cursor, selectedCardId }
+  remotePeers: new Map(),   // agentId -> { name, color, role, lastSeen, cursor, selectedCardId, groups }
+  layerMembers: new Map(),  // groupId -> { set: Set<agentId>, fetchedAt } (active members, from the daemon)
+  archivistByGroup: new Map(), // groupId -> peer (verified member announcing role "archivist")
   transfers: [],            // live x0xd /files/transfers snapshot
   _transfersSig: "",
   _viewingFile: null,
@@ -1817,6 +1831,7 @@ const app = {
   async connectLive(apiUrl, token, preferredGroupId = null) {
     if (this.client) this.client.closeWS();
     this.stopLoops();
+    this.resetPeerState();
 
     const client = new X0xLiveClient(apiUrl, token);
     const health = await client.health();
@@ -1895,6 +1910,7 @@ const app = {
   async startMockMode() {
     if (this.client) this.client.closeWS();
     this.stopLoops();
+    this.resetPeerState();
     const client = new MockDaemonClient(this.displayName);
     const ag = await client.agent();
     this.client = client;
@@ -1916,6 +1932,7 @@ const app = {
     const grpRes = await client.listGroups();
     this.layers = [];
     for (const g of (grpRes.groups || [])) {
+      await client.ensureMember(g.group_id);
       const st = await client.openGroupStore(g.group_id, "spatial-canvas-v1");
       this.layers.push({
         groupId: g.group_id, name: g.name, role: /restrict|private/i.test(g.name) ? "restricted" : "main",
@@ -1943,10 +1960,41 @@ const app = {
       if (!this.simulateOffline && this.client) this.syncAllLayersFromDaemon().catch(() => {});
     }, 2200);
     this.presenceTimer = setInterval(() => {
-      if (!this.simulateOffline && this.client) this.broadcastPresence();
+      if (!this.simulateOffline && this.client) {
+        this.broadcastPresence();
+        // Keep member lists fresh so removed members stop being trusted within ~15s.
+        for (const l of this.layers) {
+          if (Date.now() - (this.layerMembers.get(l.groupId)?.fetchedAt || 0) > 15000) this.refreshLayerMembers(l.groupId, true).catch(() => {});
+        }
+      }
       this.pruneStalePeers();
     }, 4000);
+    for (const l of this.layers) this.refreshLayerMembers(l.groupId, true).catch(() => {});
     this.broadcastPresence();
+  },
+
+  resetPeerState() {
+    this.remotePeers.clear();
+    this.layerMembers.clear();
+    this.archivistByGroup.clear();
+    this.archivistPeer = null;
+    const rail = document.getElementById("rail-archivist");
+    if (rail) rail.textContent = "none";
+  },
+
+  /** Fetch the daemon's active member list for a group (throttled to once per 3s unless forced). */
+  async refreshLayerMembers(groupId, force = false) {
+    const cur = this.layerMembers.get(groupId);
+    if (!force && cur && Date.now() - cur.fetchedAt < 3000) return cur.set;
+    if (cur) cur.fetchedAt = Date.now(); // throttle concurrent refreshes
+    const m = await this.client.groupMembers(groupId);
+    const set = new Set((m.members || []).filter(x => !x.state || x.state === "active").map(x => x.agent_id));
+    this.layerMembers.set(groupId, { set, fetchedAt: Date.now() });
+    return set;
+  },
+
+  isLayerMember(groupId, agentId) {
+    return !!this.layerMembers.get(groupId)?.set.has(agentId);
   },
 
   stopLoops() {
@@ -1976,9 +2024,13 @@ const app = {
     for (const [id, p] of this.remotePeers.entries()) {
       if (now - p.lastSeen > 15000) {
         this.remotePeers.delete(id);
-        if (this.archivistPeer?.agentId === id) this.archivistPeer = null;
+        for (const [gid, a] of this.archivistByGroup.entries()) if (a.agentId === id) this.archivistByGroup.delete(gid);
         changed = true;
       }
+    }
+    if (changed) {
+      this.archivistPeer = this.archivistByGroup.values().next().value || null;
+      document.getElementById("rail-archivist").textContent = this.archivistPeer ? `${this.archivistPeer.name} (online)` : "none";
     }
     if (changed) {
       this.renderPeersStrip();
@@ -1986,15 +2038,36 @@ const app = {
     }
   },
 
-  handleGossip(topic, msg, sender) {
-    if (this.simulateOffline || !msg) return;
-    const fromId = msg.agentId || sender;
+  handleGossip(topic, msg, sender, _afterMemberRefresh = false) {
+    if (this.simulateOffline || !msg || typeof msg !== "object") return;
+    // Identity comes only from the transport-verified sender (x0xd frame `origin`, or the mock
+    // tab ID). A payload claiming a different agentId is a spoof and is dropped.
+    if (!sender) return;
+    if (msg.agentId !== undefined && msg.agentId !== sender) return;
+    const fromId = sender;
     if (fromId === this.agentId) return;
 
+    // Gossip topics are open to the whole network, so only accept messages from active
+    // members of the group whose topic they arrived on.
+    const tm = /^x0x\.canvas\.(.+)\.(live|pin)$/.exec(String(topic || ""));
+    const gid = tm?.[1];
+    if (!gid || !this.layers.some(l => l.groupId === gid)) return;
+    if (!this.isLayerMember(gid, fromId)) {
+      // Possibly a member who joined since our last refresh: re-check once, then replay.
+      if (!_afterMemberRefresh && this.client) {
+        this.refreshLayerMembers(gid).then(() => {
+          if (this.isLayerMember(gid, fromId)) this.handleGossip(topic, msg, sender, true);
+        }).catch(() => {});
+      }
+      return;
+    }
+
     if (msg.kind === "cursor" || msg.kind === "presence_ping") {
-      const prev = this.remotePeers.get(fromId) || { agentId: fromId, name: shortId(fromId), color: peerColor(fromId), role: "operator" };
+      const prev = this.remotePeers.get(fromId) || { agentId: fromId, name: shortId(fromId), color: peerColor(fromId), role: "operator", groups: new Set() };
       const updated = {
         ...prev,
+        agentId: fromId,
+        groups: new Set([...(prev.groups || []), gid]),
         name: msg.name ? String(msg.name).slice(0, 48) : prev.name,
         color: safeColor(msg.color, prev.color),
         role: msg.role ? String(msg.role).slice(0, 24) : prev.role,
@@ -2004,6 +2077,9 @@ const app = {
       };
       this.remotePeers.set(fromId, updated);
       if (updated.role === "archivist") {
+        // Remember the archivist per group: files are only ever sent to an archivist that is a
+        // verified member of the card's own group.
+        this.archivistByGroup.set(gid, updated);
         this.archivistPeer = updated;
         document.getElementById("rail-archivist").textContent = `${updated.name} (online)`;
       }
@@ -2346,12 +2422,32 @@ const app = {
     card.updatedBy = this.agentId;
     card.authorName = this.displayName;
 
+    // Moving a card to another group layer. Both copies share the card ID, so peers who are in
+    // both groups merge them into one card. The tombstone left in the old layer therefore must:
+    //   - carry NO content (it would copy the card into the layer it is leaving), and
+    //   - never beat the live copy: every field clock is zero except `deleted` (= clk), while the
+    //     live copy's layerId/deleted are re-stamped with a strictly later clock (liveClk).
+    // Result, in any arrival order: members of both layers keep the card in the new layer;
+    // members of only the old layer see it deleted.
+    let tomb = null;
+    if (patch.layerId !== undefined && patch.layerId !== oldLayer) {
+      const liveClk = this.nextClock();
+      card.deleted = false;
+      card.fieldClocks.layerId = liveClk;
+      card.fieldClocks.deleted = liveClk;
+      card.lamport = liveClk[0];
+      card.updatedAt = liveClk[1];
+      const zero = [0, 0, ""];
+      tomb = {
+        id: card.id, layerId: oldLayer, deleted: true, attachments: [],
+        lamport: clk[0], updatedAt: clk[1], updatedBy: this.agentId,
+        fieldClocks: Object.fromEntries(CARD_MERGE_FIELDS.map(f => [f, zero]))
+      };
+      tomb.fieldClocks.deleted = clk;
+    }
+
     if (persist) {
-      if (patch.layerId && patch.layerId !== oldLayer) {
-        // Tombstone in old layer, write fresh in new layer
-        const tomb = { ...structuredClone(card), layerId: oldLayer, deleted: true, fieldClocks: { ...card.fieldClocks, deleted: clk } };
-        this.persistKV(oldLayer, `card:${card.id}`, tomb);
-      }
+      if (tomb) this.persistKV(oldLayer, `card:${card.id}`, tomb);
       this.persistKV(card.layerId, `card:${card.id}`, card);
     }
     if (render) this.renderAll();
@@ -2702,8 +2798,10 @@ const app = {
     const cached = await this.ensureAttachmentCached(cardId, attId);
     let transferId = att.transferId || null;
 
-    // If Archivist is known and local bridge exists, also initiate direct x0x file transfer to Archivist
-    if (this.archivistPeer && this.bridgeUrl && cached && this.mode === "live") {
+    // If a verified Archivist is online IN THIS CARD'S GROUP and the local bridge exists, also send
+    // the file directly to it. Never send to an archivist known only from another group.
+    const archivist = this.archivistByGroup.get(layer.groupId);
+    if (archivist && this.isLayerMember(layer.groupId, archivist.agentId) && this.bridgeUrl && cached && this.mode === "live") {
       try {
         const sr = await fetch(`${this.bridgeUrl}/api/stage-file`, {
           method: "POST",
@@ -2713,7 +2811,7 @@ const app = {
         const staged = await sr.json();
         if (sr.ok) {
           const tx = await this.client.sendFile({
-            agent_id: this.archivistPeer.agentId, filename: att.name, size: att.size, sha256: att.sha256, path: staged.path
+            agent_id: archivist.agentId, filename: att.name, size: att.size, sha256: att.sha256, path: staged.path
           });
           transferId = tx.transfer_id;
         }

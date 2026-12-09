@@ -133,6 +133,15 @@ node archivist-agent.js --invite "x0x://invite/..." --label "Team-Archivist"
 
 Pass `--evm-network arbitrum-sepolia` (or set `ANT_EVM_NETWORK`) to target a testnet instead of `arbitrum-one`.
 
+Gossip topics are open to anyone on the x0x network, so the Archivist only pays for requests it can attribute to a group member. Each request is identified by the daemon-reported `origin` of the gossip message, never by fields inside it. A request is refused when:
+- the sender is not an active member of the watched group,
+- the request claims a different `requesterAgentId` than the real sender,
+- it arrived on another group's topic,
+- it is larger than `--max-bytes` (default 50 MiB), or
+- the member has exceeded `--max-pins-per-hour` (default 60).
+
+Files sent by P2P transfer must come from the same member who asked for the pin, and must match the requested SHA-256.
+
 ---
 
 ## Use-Case Templates & Custom Schema Builder

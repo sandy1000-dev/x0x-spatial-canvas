@@ -1008,6 +1008,66 @@ function b64ToUtf8(b64) {
   return new TextDecoder().decode(bytes);
 }
 
+function bytesToB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/* ---------- GOSSIP ENCRYPTION ----------
+ * x0x gossip topics are not encrypted for the group: anyone on the network who knows a group ID
+ * can subscribe to x0x.canvas.<gid>.* and read every message. So every message is sealed with
+ * AES-256-GCM under a key that lives only in the group's own (MLS-encrypted) store, at
+ * `meta:gossipkey:<kid>`, one entry per key so concurrent mints never overwrite each other.
+ * Senders use the key with the highest generation (then highest kid); receivers accept any key
+ * in the store. A new generation is minted when a member leaves, so they can't read later
+ * messages. The topic is bound in as additional data so a message can't be replayed elsewhere.
+ * archivist-agent.js implements the same format. */
+const GOSSIP_KEY_PREFIX = "meta:gossipkey:";
+const GOSSIP_MAX_GEN = 1e6;
+
+function gossipCryptoAvailable() {
+  return typeof crypto !== "undefined" && !!crypto.subtle && typeof crypto.getRandomValues === "function";
+}
+
+function parseGossipKeyRecord(key, val) {
+  const kid = key.slice(GOSSIP_KEY_PREFIX.length);
+  if (!/^[0-9a-f]{16,64}$/.test(kid) || !val || val.kid !== kid || typeof val.key !== "string") return null;
+  const gen = Number(val.gen);
+  if (!Number.isInteger(gen) || gen < 1 || gen > GOSSIP_MAX_GEN) return null;
+  let raw;
+  try { raw = b64ToBytes(val.key); } catch { return null; }
+  if (raw.length !== 32) return null;
+  return { kid, gen, raw, cryptoKey: null };
+}
+
+async function gossipCryptoKey(rec) {
+  if (!rec.cryptoKey) rec.cryptoKey = await crypto.subtle.importKey("raw", rec.raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+  return rec.cryptoKey;
+}
+
+async function encryptGossip(rec, topic, msg) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(topic) },
+    await gossipCryptoKey(rec), new TextEncoder().encode(JSON.stringify(msg)));
+  return { x0xenc: 1, kid: rec.kid, iv: bytesToB64(iv), ct: bytesToB64(new Uint8Array(ct)) };
+}
+
+async function decryptGossip(rec, topic, env) {
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64ToBytes(String(env.iv)), additionalData: new TextEncoder().encode(topic) },
+    await gossipCryptoKey(rec), b64ToBytes(String(env.ct)));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+
 function arrayBufferToB64(buf) {
   const bytes = new Uint8Array(buf);
   let bin = "";
@@ -1758,6 +1818,7 @@ const app = {
   edges: new Map(),     // edgeId -> edge
   snapshots: new Map(), // snapId -> snapshot record
   keyHashes: new Map(), // `${storeId}::${key}` -> content_hash / updated_at
+  gossipKeys: new Map(), // groupId -> Map(kid -> { kid, gen, raw, cryptoKey })
   dirtyQueue: new Map(),// `${layerId}::${key}` -> { layerId, key, value } (for offline edits!)
 
   // Ephemeral UI & Multiplayer State
@@ -1917,7 +1978,7 @@ const app = {
       agent_id: ag.agent_id, machine_id: ag.machine_id
     }, null, 2);
 
-    client.onGossip = (topic, payload, sender) => this.handleGossip(topic, payload, sender);
+    client.onGossip = (topic, payload, sender) => { this.receiveGossip(topic, payload, sender).catch(() => {}); };
     client.onWsStatus = (st) => {
       if (st === "closed" && this.mode === "live" && !this.simulateOffline) {
         setTimeout(() => { if (this.mode === "live" && !this.simulateOffline) client.connectWS().catch(() => {}); }, 2500);
@@ -1963,6 +2024,7 @@ const app = {
 
     await this.syncAllLayersFromDaemon();
     await this.publishRestrictedMarkers();
+    await this.ensureGossipKeys();
     this.startLoops();
     this.updateStatusUI();
     this.renderBanners();
@@ -1984,7 +2046,7 @@ const app = {
     this.agentId = ag.agent_id;
     this.myColor = peerColor(this.agentId);
 
-    client.onGossip = (topic, payload, sender) => this.handleGossip(topic, payload, sender);
+    client.onGossip = (topic, payload, sender) => { this.receiveGossip(topic, payload, sender).catch(() => {}); };
     client.onStoreUpdate = (storeId, key, val) => {
       const layer = this.layers.find(l => l.storeId === storeId);
       if (layer) {
@@ -2012,6 +2074,7 @@ const app = {
 
     await this.syncAllLayersFromDaemon();
     await this.publishRestrictedMarkers();
+    await this.ensureGossipKeys();
     this.startLoops();
     this.updateStatusUI();
     this.renderBanners();
@@ -2053,10 +2116,89 @@ const app = {
     const cur = this.layerMembers.get(groupId);
     if (!force && cur && Date.now() - cur.fetchedAt < 3000) return cur.set;
     if (cur) cur.fetchedAt = Date.now(); // throttle concurrent refreshes
+    const prev = cur?.set;
     const m = await this.client.groupMembers(groupId);
     const set = new Set((m.members || []).filter(x => !x.state || x.state === "active").map(x => x.agent_id));
     this.layerMembers.set(groupId, { set, fetchedAt: Date.now() });
+    // Someone left (or was removed): start a new gossip key generation so they can't read what
+    // the group says from now on. Every remaining member may do this; they converge on one key.
+    if (prev && set.has(this.agentId) && [...prev].some(a => !set.has(a))) {
+      this.mintGossipKey(groupId, { rotate: true }).catch(() => {});
+    }
     return set;
+  },
+
+  /* ---------- ENCRYPTED GOSSIP ---------- */
+  addGossipKey(groupId, rec) {
+    let ring = this.gossipKeys.get(groupId);
+    if (!ring) { ring = new Map(); this.gossipKeys.set(groupId, ring); }
+    if (!ring.has(rec.kid)) ring.set(rec.kid, rec);
+  },
+
+  currentGossipKey(groupId) {
+    let best = null;
+    for (const r of (this.gossipKeys.get(groupId)?.values() || [])) {
+      if (!best || r.gen > best.gen || (r.gen === best.gen && r.kid > best.kid)) best = r;
+    }
+    return best;
+  },
+
+  async mintGossipKey(groupId, { rotate = false } = {}) {
+    if (!gossipCryptoAvailable() || this.readOnly || !this.client) return null;
+    if (!this.layers.some(l => l.groupId === groupId)) return null;
+    const cur = this.currentGossipKey(groupId);
+    if (cur && !rotate) return cur;
+    const gen = Math.min((cur?.gen || 0) + 1, GOSSIP_MAX_GEN);
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const kid = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+    const rec = { kid, gen, raw, cryptoKey: null };
+    this.addGossipKey(groupId, rec); // before persistKV, whose sync hint is sent under this key
+    await this.persistKV(groupId, GOSSIP_KEY_PREFIX + kid, { kid, gen, key: bytesToB64(raw), createdBy: this.agentId, createdAt: Date.now() });
+    return rec;
+  },
+
+  async ensureGossipKeys() {
+    for (const l of this.layers) {
+      if (!this.currentGossipKey(l.groupId)) await this.mintGossipKey(l.groupId).catch(() => {});
+    }
+  },
+
+  async sendGossip(groupId, channel, msg) {
+    if (!this.client) return;
+    if (!gossipCryptoAvailable()) {
+      // Never fall back to plaintext: that is what this protects against.
+      if (!this._warnedNoCrypto) {
+        this._warnedNoCrypto = true;
+        this.toast("This browser has no WebCrypto here, so live presence and pin requests are not sent. Open the canvas via http://127.0.0.1 or file://.", "warn");
+      }
+      return;
+    }
+    const rec = this.currentGossipKey(groupId) || await this.mintGossipKey(groupId);
+    if (!rec) return;
+    const topic = `x0x.canvas.${groupId}.${channel}`;
+    return this.client.publish(topic, await encryptGossip(rec, topic, msg));
+  },
+
+  async receiveGossip(topic, payload, sender) {
+    if (!payload || typeof payload !== "object") return;
+    // Canvases from before gossip encryption send plaintext. It still goes through every
+    // membership and identity check in handleGossip; it just isn't confidential.
+    if (payload.x0xenc === undefined) return this.handleGossip(topic, payload, sender);
+    if (payload.x0xenc !== 1 || !gossipCryptoAvailable()) return;
+    const gid = /^x0x\.canvas\.(.+)\.(live|pin)$/.exec(String(topic || ""))?.[1];
+    if (!gid || !this.layers.some(l => l.groupId === gid)) return;
+    const kid = String(payload.kid || "");
+    let rec = this.gossipKeys.get(gid)?.get(kid);
+    if (!rec && Date.now() - (this._gossipKeyRefreshAt || 0) > 2000) {
+      // A key we haven't synced yet (e.g. just minted by a peer): pull the store once and retry.
+      this._gossipKeyRefreshAt = Date.now();
+      await this.syncAllLayersFromDaemon().catch(() => {});
+      rec = this.gossipKeys.get(gid)?.get(kid);
+    }
+    if (!rec) return;
+    let msg;
+    try { msg = await decryptGossip(rec, topic, payload); } catch { return; }
+    this.handleGossip(topic, msg, sender);
   },
 
   isLayerMember(groupId, agentId) {
@@ -2071,7 +2213,7 @@ const app = {
 
   broadcastPresence() {
     for (const layer of this.layers) {
-      this.client?.publish(`x0x.canvas.${layer.groupId}.live`, {
+      this.sendGossip(layer.groupId, "live", {
         kind: "presence_ping",
         agentId: this.agentId,
         name: this.displayName,
@@ -2208,6 +2350,9 @@ const app = {
     if (key === "meta:board") {
       const r = mergeGenericCRDT(this.boardMeta, val);
       if (r.changed) { this.boardMeta = r.merged; changed = true; }
+    } else if (key.startsWith(GOSSIP_KEY_PREFIX)) {
+      const rec = parseGossipKeyRecord(key, val);
+      if (rec) this.addGossipKey(layerId, rec);
     } else if (key === "meta:layer") {
       // Only ever upgrades to restricted, and only for the group whose store holds the marker.
       const layer = this.layers.find(l => l.groupId === layerId);
@@ -2333,7 +2478,7 @@ const app = {
 
     try {
       await this.client.storePut(targetLayer.storeId, key, value);
-      this.client.publish(`x0x.canvas.${targetLayer.groupId}.live`, {
+      this.sendGossip(targetLayer.groupId, "live", {
         kind: "sync_hint", agentId: this.agentId, key, lamport: this.lamport
       }).catch(() => {});
     } catch (err) {
@@ -2397,6 +2542,7 @@ const app = {
     this.client.subscribeTopic(`x0x.canvas.${gid}.live`);
     this.client.subscribeTopic(`x0x.canvas.${gid}.pin`);
     if (role === "restricted") await this.markLayerRestricted(gid);
+    await this.mintGossipKey(gid).catch(() => {});
     return layer;
   },
 
@@ -2483,6 +2629,7 @@ const app = {
       this.client.subscribeTopic(`x0x.canvas.${gid}.pin`);
       document.getElementById("join-invite-input").value = "";
       await this.syncAllLayersFromDaemon();
+      await this.ensureGossipKeys();
       this.renderGroupsModal();
       this.renderAll();
       this.toast(`Joined "${res.group_name || shortId(gid)}" and synced CRDT state!`, "ok");
@@ -2996,7 +3143,7 @@ const app = {
     // Inline base64 for payloads <= 180KB so even browser-only peers without a local staging bridge can delegate to Archivist!
     const inlineBase64 = (cached && att.size <= 180 * 1024) ? cached.b64 : undefined;
 
-    await this.client.publish(`x0x.canvas.${layer.groupId}.pin`, {
+    await this.sendGossip(layer.groupId, "pin", {
       tag: "#pin-request",
       kind: "pin_request",
       requestId: uid("pin"),
@@ -3201,7 +3348,7 @@ const app = {
     const hash = await sha256Hex(new TextEncoder().encode(jsonStr));
     const reqId = uid("snapreq");
 
-    await this.client.publish(`x0x.canvas.${mainLayer.groupId}.pin`, {
+    await this.sendGossip(mainLayer.groupId, "pin", {
       tag: "#pin-request",
       kind: "pin_request",
       isSnapshot: true,
@@ -3502,7 +3649,7 @@ const app = {
           this.lastCursorSend = now;
           const layerId = this.activeWriteLayerId || this.layers[0]?.groupId;
           if (layerId) {
-            this.client.publish(`x0x.canvas.${layerId}.live`, {
+            this.sendGossip(layerId, "live", {
               kind: "cursor", agentId: this.agentId, name: this.displayName, color: this.myColor,
               x: Math.round(worldX), y: Math.round(worldY), selectedCardId: this.selectedCardId, ts: now
             }).catch(() => {});

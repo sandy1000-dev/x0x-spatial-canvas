@@ -135,6 +135,7 @@ class X0xClient {
   joinGroup(invite, displayName) { return this.req("POST", "/groups/join", { invite, display_name: displayName }); }
   groupMembers(gid) { return this.req("GET", `/groups/${encodeURIComponent(gid)}/members`); }
   openGroupStore(gid, name = "spatial-canvas-v1") { return this.req("POST", `/groups/${encodeURIComponent(gid)}/stores`, { name }); }
+  storeKeys(storeId) { return this.req("GET", `/stores/${encodeURIComponent(storeId)}/keys`); }
   storeGet(storeId, key) { return this.req("GET", `/stores/${encodeURIComponent(storeId)}/${encodeURIComponent(key)}`); }
   storePut(storeId, key, obj) {
     return this.req("PUT", `/stores/${encodeURIComponent(storeId)}/${encodeURIComponent(key)}`, {
@@ -151,6 +152,102 @@ class X0xClient {
   listTransfers() { return this.req("GET", "/files/transfers"); }
   acceptTransfer(id) { return this.req("POST", `/files/accept/${encodeURIComponent(id)}`, {}); }
   createSession() { return this.req("POST", "/auth/session", {}); }
+}
+
+/* ---------- Gossip encryption (same format as canvas.html) ----------
+ * Gossip topics can be read by anyone on the x0x network, so every message is sealed with
+ * AES-256-GCM under a key kept in the group's MLS-encrypted store at `meta:gossipkey:<kid>`.
+ * Send with the highest generation (then kid); accept any key in the store; the topic is bound
+ * in as additional data. Plaintext is never sent. */
+const GOSSIP_KEY_PREFIX = "meta:gossipkey:";
+const GOSSIP_MAX_GEN = 1e6;
+
+class GossipKeyring {
+  constructor(client, trackedGroups, agentId) {
+    this.client = client;
+    this.groups = trackedGroups;
+    this.agentId = agentId;
+    this.rings = new Map(); // gid -> Map(kid -> { kid, gen, raw })
+    this.loadedAt = new Map();
+  }
+  static gidOf(topic) { return /^x0x\.canvas\.(.+)\.(live|pin)$/.exec(String(topic || ""))?.[1] || null; }
+  static parse(key, val) {
+    const kid = key.slice(GOSSIP_KEY_PREFIX.length);
+    if (!/^[0-9a-f]{16,64}$/.test(kid) || !val || val.kid !== kid || typeof val.key !== "string") return null;
+    const gen = Number(val.gen);
+    if (!Number.isInteger(gen) || gen < 1 || gen > GOSSIP_MAX_GEN) return null;
+    const raw = Buffer.from(val.key, "base64");
+    return raw.length === 32 ? { kid, gen, raw } : null;
+  }
+  ring(gid) {
+    if (!this.rings.has(gid)) this.rings.set(gid, new Map());
+    return this.rings.get(gid);
+  }
+  async load(gid) {
+    const grp = this.groups.get(gid);
+    if (!grp) return;
+    this.loadedAt.set(gid, Date.now());
+    const ring = this.ring(gid);
+    const res = await this.client.storeKeys(grp.storeId);
+    for (const item of (res.keys || [])) {
+      const key = String(item.key || "");
+      if (!key.startsWith(GOSSIP_KEY_PREFIX) || ring.has(key.slice(GOSSIP_KEY_PREFIX.length))) continue;
+      try {
+        const got = await this.client.storeGet(grp.storeId, key);
+        const rec = GossipKeyring.parse(key, JSON.parse(Buffer.from(got.value, "base64").toString("utf8")));
+        if (rec) ring.set(rec.kid, rec);
+      } catch {}
+    }
+  }
+  current(gid) {
+    let best = null;
+    for (const r of this.ring(gid).values()) if (!best || r.gen > best.gen || (r.gen === best.gen && r.kid > best.kid)) best = r;
+    return best;
+  }
+  // Only when the group has no key at all (no canvas has connected yet); canvases handle rotation.
+  async ensure(gid) {
+    if (this.current(gid)) return this.current(gid);
+    await this.load(gid).catch(() => {});
+    if (this.current(gid)) return this.current(gid);
+    const grp = this.groups.get(gid);
+    if (!grp) return null;
+    const rec = { kid: crypto.randomBytes(12).toString("hex"), gen: 1, raw: crypto.randomBytes(32) };
+    await this.client.storePut(grp.storeId, GOSSIP_KEY_PREFIX + rec.kid, {
+      kid: rec.kid, gen: rec.gen, key: rec.raw.toString("base64"), createdBy: this.agentId, createdAt: Date.now()
+    });
+    this.ring(gid).set(rec.kid, rec);
+    return rec;
+  }
+  async seal(topic, obj) {
+    const gid = GossipKeyring.gidOf(topic);
+    const rec = gid && await this.ensure(gid);
+    if (!rec) throw new Error(`no gossip key for ${topic}; not sending plaintext`);
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv("aes-256-gcm", rec.raw, iv);
+    c.setAAD(Buffer.from(topic, "utf8"));
+    const ct = Buffer.concat([c.update(JSON.stringify(obj), "utf8"), c.final(), c.getAuthTag()]);
+    return { x0xenc: 1, kid: rec.kid, iv: iv.toString("base64"), ct: ct.toString("base64") };
+  }
+  // Returns the plaintext message, or null if it can't be authenticated with a key of this group.
+  async open(topic, env) {
+    const gid = GossipKeyring.gidOf(topic);
+    if (!gid || env?.x0xenc !== 1) return null;
+    const kid = String(env.kid || "");
+    let rec = this.ring(gid).get(kid);
+    if (!rec && Date.now() - (this.loadedAt.get(gid) || 0) > 2000) {
+      await this.load(gid).catch(() => {});
+      rec = this.ring(gid).get(kid);
+    }
+    if (!rec) return null;
+    try {
+      const buf = Buffer.from(String(env.ct), "base64");
+      if (buf.length < 16) return null;
+      const d = crypto.createDecipheriv("aes-256-gcm", rec.raw, Buffer.from(String(env.iv), "base64"));
+      d.setAAD(Buffer.from(topic, "utf8"));
+      d.setAuthTag(buf.subarray(buf.length - 16));
+      return JSON.parse(Buffer.concat([d.update(buf.subarray(0, buf.length - 16)), d.final()]).toString("utf8"));
+    } catch { return null; }
+  }
 }
 
 async function uploadToAutonomi(filePath, { antBin, evmNetwork, dryRun }) {
@@ -252,6 +349,14 @@ async function main() {
     const memberSet = new Set((mRes.members || []).filter(m => m.state === "active").map(m => m.agent_id));
     trackedGroups.set(gid, { name: g.name || gid, storeId: store.id, members: memberSet });
     console.log(`[archivist] Watching group "${g.name}" (${gid.slice(0, 12)}…) -> store ${store.store_id.slice(0, 12)}…`);
+  }
+
+  // Every publish from here on is sealed with the group's gossip key.
+  const gossip = new GossipKeyring(client, trackedGroups, agentId);
+  const publishPlain = client.publish.bind(client);
+  client.publish = async (topic, obj) => publishPlain(topic, await gossip.seal(topic, obj));
+  for (const gid of trackedGroups.keys()) {
+    await gossip.ensure(gid).catch(e => console.warn(`[archivist] Gossip key for ${gid.slice(0, 12)}… unavailable: ${e.message}`));
   }
 
   const processedRequests = new Set();
@@ -506,12 +611,15 @@ async function main() {
         const frame = JSON.parse(String(ev.data));
         const rawPayload = frame.payload || frame.data?.payload;
         if (!rawPayload) return;
-        const payload = JSON.parse(Buffer.from(rawPayload, "base64").toString("utf8"));
+        const topic = frame.topic || frame.data?.topic;
+        let payload = JSON.parse(Buffer.from(rawPayload, "base64").toString("utf8"));
+        // Sealed messages must open with one of this group's keys. Plaintext comes from canvases
+        // that predate gossip encryption; it still passes every membership check below.
+        if (payload && payload.x0xenc !== undefined) payload = await gossip.open(topic, payload);
         if (payload && (payload.tag === "#pin-request" || payload.kind === "pin_request")) {
           // `origin` is set by x0xd to the publisher's agent ID; anyone on the gossip network can
           // publish to this topic, so it is the only trustworthy identity on the message.
           const origin = frame.origin || frame.data?.origin || null;
-          const topic = frame.topic || frame.data?.topic;
           const refusal = await authorisePinRequest(payload, origin, topic);
           if (refusal) {
             console.warn(`[archivist] Refused #pin-request ${String(payload.requestId || "?").slice(0, 40)}: ${refusal}`);
@@ -538,6 +646,7 @@ async function main() {
   // Presence heartbeat + incoming file transfer watcher
   setInterval(async () => {
     for (const [gid, grp] of trackedGroups.entries()) {
+      await gossip.load(gid).catch(() => {}); // pick up rotated keys
       client.publish(`x0x.canvas.${gid}.live`, {
         kind: "presence_ping",
         agentId,

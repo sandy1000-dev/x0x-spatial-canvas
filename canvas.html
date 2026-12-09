@@ -1067,6 +1067,37 @@ function escHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+/* Peer-supplied values (CRDT cards, templates, gossip) are untrusted. Colors go into
+ * CSS, so only plain hex colors are allowed (blocks url(...) beacons and CSS injection). */
+function safeColor(c, fallback = "#64748b") {
+  const s = typeof c === "string" ? c.trim() : "";
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+
+/* Coerce a peer-supplied value to a finite number (positions/sizes end up in SVG markup). */
+function num(v, fallback = 0) {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeCard(c) {
+  if (!c || typeof c !== "object") return c;
+  c.x = num(c.x);
+  c.y = num(c.y);
+  c.w = num(c.w, 275) || 275;
+  c.h = num(c.h, 195) || 195;
+  c.tags = Array.isArray(c.tags) ? c.tags.map(t => String(t)) : [];
+  c.attachments = Array.isArray(c.attachments) ? c.attachments.filter(a => a && typeof a === "object") : [];
+  if (!c.customFields || typeof c.customFields !== "object" || Array.isArray(c.customFields)) c.customFields = {};
+  return c;
+}
+
+/* Build data attributes for a delegated UI action. Never interpolate data into inline
+ * on* handlers: HTML-entity escaping is undone by the parser before the JS runs. */
+function uiAct(action, a = "", b = "") {
+  return `data-act="${escHtml(action)}" data-a="${escHtml(a)}" data-b="${escHtml(b)}"`;
+}
+
 function renderMarkdown(md) {
   if (!md) return "";
   const lines = escHtml(md).split(/\r?\n/);
@@ -1100,7 +1131,8 @@ function inlineMd(s) {
 }
 
 function formatBytes(n) {
-  if (!n && n !== 0) return "0 B";
+  n = Number(n);
+  if (!Number.isFinite(n) || n < 0) return "0 B";
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
@@ -1309,6 +1341,40 @@ function compareClock(a, b) {
 
 const CARD_MERGE_FIELDS = ["type", "title", "body", "x", "y", "w", "h", "status", "checked", "tags", "color", "customFields", "assignee", "deleted", "layerId"];
 
+/* JSON with sorted keys, so equal values always serialize identically (used for tie-breaks
+ * and to detect when our merged state differs from what the store holds). */
+function stableStringify(v) {
+  if (v === undefined) return "null";
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return "[" + v.map(stableStringify).join(",") + "]";
+  return "{" + Object.keys(v).filter(k => v[k] !== undefined).sort()
+    .map(k => JSON.stringify(k) + ":" + stableStringify(v[k])).join(",") + "}";
+}
+
+const cardFallbackClock = c => [c?.lamport || 0, c?.updatedAt || 0, c?.updatedBy || c?.createdBy || ""];
+
+/* Attachments merge by a single total order, so merging is order-independent (commutative,
+ * associative, idempotent) — required for write-back to converge instead of ping-ponging.
+ * A removal is final; a pinned Data Map beats an unpinned copy; otherwise the latest edit wins. */
+function attachmentRank(a) {
+  return a.pinStatus === "pinned" ? 4 : a.pinStatus === "simulated" ? 3 : a.pinStatus === "pending" ? 2 : 1;
+}
+function compareAttachments(a, b) {
+  const ka = [a.removed ? 1 : 0, a.dataMap ? 1 : 0, num(a.updatedAt), attachmentRank(a)];
+  const kb = [b.removed ? 1 : 0, b.dataMap ? 1 : 0, num(b.updatedAt), attachmentRank(b)];
+  for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] - kb[i];
+  const sa = stableStringify(a), sb = stableStringify(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/* The parts of a card peers must agree on (values only; clocks and bookkeeping excluded). */
+function cardFingerprint(c) {
+  const o = {};
+  for (const f of CARD_MERGE_FIELDS) o[f] = c?.[f] ?? null;
+  o.attachments = (c?.attachments || []).slice().sort((a, b) => String(a.id) < String(b.id) ? -1 : 1);
+  return stableStringify(o);
+}
+
 function mergeCardCRDT(local, remote) {
   if (!local) return { merged: structuredClone(remote), changed: true };
   if (!remote) return { merged: structuredClone(local), changed: false };
@@ -1316,13 +1382,16 @@ function mergeCardCRDT(local, remote) {
   out.fieldClocks = { ...(local.fieldClocks || {}) };
   let changed = false;
 
-  const fallbackLocal = [local.lamport || 0, local.updatedAt || 0, local.updatedBy || local.createdBy || ""];
-  const fallbackRemote = [remote.lamport || 0, remote.updatedAt || 0, remote.updatedBy || remote.createdBy || ""];
+  const fallbackLocal = cardFallbackClock(local);
+  const fallbackRemote = cardFallbackClock(remote);
 
   for (const field of CARD_MERGE_FIELDS) {
     const lc = local.fieldClocks?.[field] || fallbackLocal;
     const rc = remote.fieldClocks?.[field] || fallbackRemote;
-    if (compareClock(rc, lc) > 0) {
+    const cmp = compareClock(rc, lc);
+    // Equal clocks with different values (only possible for legacy/odd data) are broken by
+    // value, so every peer picks the same winner.
+    if (cmp > 0 || (cmp === 0 && stableStringify(remote[field]) > stableStringify(local[field]))) {
       out[field] = structuredClone(remote[field]);
       out.fieldClocks[field] = rc;
       changed = true;
@@ -1331,20 +1400,15 @@ function mergeCardCRDT(local, remote) {
     }
   }
 
-  // Merge attachments deterministically by attachment ID (preferring pinned Data Maps!)
+  // Merge attachments by ID using the total order above (removals are tombstones, not deletions
+  // from the array, so they propagate instead of being resurrected by peers who still hold them).
   const attMap = new Map();
   for (const a of (local.attachments || [])) attMap.set(a.id, structuredClone(a));
   for (const ra of (remote.attachments || [])) {
     const la = attMap.get(ra.id);
-    if (!la) {
+    if (!la || compareAttachments(ra, la) > 0) {
       attMap.set(ra.id, structuredClone(ra));
       changed = true;
-    } else {
-      const rank = s => s === "pinned" ? 4 : s === "simulated" ? 3 : s === "pending" ? 2 : 1;
-      if ((ra.dataMap && !la.dataMap) || rank(ra.pinStatus) > rank(la.pinStatus) || (ra.updatedAt || 0) > (la.updatedAt || 0)) {
-        attMap.set(ra.id, { ...la, ...ra });
-        changed = true;
-      }
     }
   }
   out.attachments = Array.from(attMap.values());
@@ -1363,7 +1427,9 @@ function mergeGenericCRDT(local, remote) {
   if (!remote) return { merged: structuredClone(local), changed: false };
   const lc = [local.lamport || 0, local.updatedAt || 0, local.updatedBy || local.createdBy || ""];
   const rc = [remote.lamport || 0, remote.updatedAt || 0, remote.updatedBy || remote.createdBy || ""];
-  if (compareClock(rc, lc) > 0) return { merged: structuredClone(remote), changed: true };
+  const cmp = compareClock(rc, lc);
+  // Ties broken by value so every peer picks the same winner.
+  if (cmp > 0 || (cmp === 0 && stableStringify(remote) > stableStringify(local))) return { merged: structuredClone(remote), changed: true };
   return { merged: structuredClone(local), changed: false };
 }
 
@@ -1484,7 +1550,9 @@ class X0xLiveClient {
           if (frame.type === "message" || frame.topic) {
             const rawPayload = frame.payload || frame.data?.payload;
             const topic = frame.topic || frame.data?.topic;
-            const sender = frame.origin || frame.sender || frame.agent_id || frame.data?.origin;
+            // `origin` is set by x0xd to the publisher's agent ID. It is the only identity we trust;
+            // anything inside the payload (agentId, name, role) is just a claim by the sender.
+            const sender = frame.origin || frame.data?.origin || null;
             if (rawPayload && this.onGossip) {
               const decoded = JSON.parse(b64ToUtf8(rawPayload));
               this.onGossip(topic, decoded, sender);
@@ -1580,6 +1648,16 @@ class MockDaemonClient {
     const g = this._loadGroups().find(x => x.group_id === groupId);
     return { ok: true, members: g?.members || [] };
   }
+  // Mock tabs share every mock group: make sure this tab is listed as an active member,
+  // so membership checks on gossip behave like a real joined group.
+  async ensureMember(groupId) {
+    const groups = this._loadGroups();
+    const g = groups.find(x => x.group_id === groupId);
+    if (g && !g.members.find(m => m.agent_id === this.agentId)) {
+      g.members.push({ agent_id: this.agentId, display_name: this.displayName, role: "member", state: "active" });
+      this._saveGroups(groups);
+    }
+  }
   async openGroupStore(groupId, storeName = "spatial-canvas-v1") {
     const id = `mock/group/${groupId}/kv/${storeName}`;
     return { ok: true, id, store_id: storeName, group_id: groupId, topic: id };
@@ -1659,7 +1737,9 @@ const app = {
   linkMode: false,
   linkSourceId: null,
   editingEdge: null,
-  remotePeers: new Map(),   // agentId -> { name, color, role, lastSeen, cursor, selectedCardId }
+  remotePeers: new Map(),   // agentId -> { name, color, role, lastSeen, cursor, selectedCardId, groups }
+  layerMembers: new Map(),  // groupId -> { set: Set<agentId>, fetchedAt } (active members, from the daemon)
+  archivistByGroup: new Map(), // groupId -> peer (verified member announcing role "archivist")
   transfers: [],            // live x0xd /files/transfers snapshot
   _transfersSig: "",
   _viewingFile: null,
@@ -1757,7 +1837,7 @@ const app = {
     this.cards.clear();
     this.edges.clear();
     this.snapshots.clear();
-    for (const c of (snap.cards || [])) this.cards.set(c.id, c);
+    for (const c of (snap.cards || [])) if (c && c.id) this.cards.set(String(c.id), normalizeCard(c));
     for (const e of (snap.edges || [])) this.edges.set(e.id, e);
     for (const s of (snap.snapshots || [])) this.snapshots.set(s.id, s);
     this.updateStatusUI();
@@ -1785,6 +1865,7 @@ const app = {
   async connectLive(apiUrl, token, preferredGroupId = null) {
     if (this.client) this.client.closeWS();
     this.stopLoops();
+    this.resetPeerState();
 
     const client = new X0xLiveClient(apiUrl, token);
     const health = await client.health();
@@ -1863,6 +1944,7 @@ const app = {
   async startMockMode() {
     if (this.client) this.client.closeWS();
     this.stopLoops();
+    this.resetPeerState();
     const client = new MockDaemonClient(this.displayName);
     const ag = await client.agent();
     this.client = client;
@@ -1878,12 +1960,14 @@ const app = {
       if (layer) {
         this.applyRemoteKV(layer.groupId, key, val);
         this.renderAll();
+        this.flushWriteBacks().catch(() => {});
       }
     };
 
     const grpRes = await client.listGroups();
     this.layers = [];
     for (const g of (grpRes.groups || [])) {
+      await client.ensureMember(g.group_id);
       const st = await client.openGroupStore(g.group_id, "spatial-canvas-v1");
       this.layers.push({
         groupId: g.group_id, name: g.name, role: /restrict|private/i.test(g.name) ? "restricted" : "main",
@@ -1911,10 +1995,41 @@ const app = {
       if (!this.simulateOffline && this.client) this.syncAllLayersFromDaemon().catch(() => {});
     }, 2200);
     this.presenceTimer = setInterval(() => {
-      if (!this.simulateOffline && this.client) this.broadcastPresence();
+      if (!this.simulateOffline && this.client) {
+        this.broadcastPresence();
+        // Keep member lists fresh so removed members stop being trusted within ~15s.
+        for (const l of this.layers) {
+          if (Date.now() - (this.layerMembers.get(l.groupId)?.fetchedAt || 0) > 15000) this.refreshLayerMembers(l.groupId, true).catch(() => {});
+        }
+      }
       this.pruneStalePeers();
     }, 4000);
+    for (const l of this.layers) this.refreshLayerMembers(l.groupId, true).catch(() => {});
     this.broadcastPresence();
+  },
+
+  resetPeerState() {
+    this.remotePeers.clear();
+    this.layerMembers.clear();
+    this.archivistByGroup.clear();
+    this.archivistPeer = null;
+    const rail = document.getElementById("rail-archivist");
+    if (rail) rail.textContent = "none";
+  },
+
+  /** Fetch the daemon's active member list for a group (throttled to once per 3s unless forced). */
+  async refreshLayerMembers(groupId, force = false) {
+    const cur = this.layerMembers.get(groupId);
+    if (!force && cur && Date.now() - cur.fetchedAt < 3000) return cur.set;
+    if (cur) cur.fetchedAt = Date.now(); // throttle concurrent refreshes
+    const m = await this.client.groupMembers(groupId);
+    const set = new Set((m.members || []).filter(x => !x.state || x.state === "active").map(x => x.agent_id));
+    this.layerMembers.set(groupId, { set, fetchedAt: Date.now() });
+    return set;
+  },
+
+  isLayerMember(groupId, agentId) {
+    return !!this.layerMembers.get(groupId)?.set.has(agentId);
   },
 
   stopLoops() {
@@ -1944,9 +2059,13 @@ const app = {
     for (const [id, p] of this.remotePeers.entries()) {
       if (now - p.lastSeen > 15000) {
         this.remotePeers.delete(id);
-        if (this.archivistPeer?.agentId === id) this.archivistPeer = null;
+        for (const [gid, a] of this.archivistByGroup.entries()) if (a.agentId === id) this.archivistByGroup.delete(gid);
         changed = true;
       }
+    }
+    if (changed) {
+      this.archivistPeer = this.archivistByGroup.values().next().value || null;
+      document.getElementById("rail-archivist").textContent = this.archivistPeer ? `${this.archivistPeer.name} (online)` : "none";
     }
     if (changed) {
       this.renderPeersStrip();
@@ -1954,24 +2073,48 @@ const app = {
     }
   },
 
-  handleGossip(topic, msg, sender) {
-    if (this.simulateOffline || !msg) return;
-    const fromId = msg.agentId || sender;
+  handleGossip(topic, msg, sender, _afterMemberRefresh = false) {
+    if (this.simulateOffline || !msg || typeof msg !== "object") return;
+    // Identity comes only from the transport-verified sender (x0xd frame `origin`, or the mock
+    // tab ID). A payload claiming a different agentId is a spoof and is dropped.
+    if (!sender) return;
+    if (msg.agentId !== undefined && msg.agentId !== sender) return;
+    const fromId = sender;
     if (fromId === this.agentId) return;
 
+    // Gossip topics are open to the whole network, so only accept messages from active
+    // members of the group whose topic they arrived on.
+    const tm = /^x0x\.canvas\.(.+)\.(live|pin)$/.exec(String(topic || ""));
+    const gid = tm?.[1];
+    if (!gid || !this.layers.some(l => l.groupId === gid)) return;
+    if (!this.isLayerMember(gid, fromId)) {
+      // Possibly a member who joined since our last refresh: re-check once, then replay.
+      if (!_afterMemberRefresh && this.client) {
+        this.refreshLayerMembers(gid).then(() => {
+          if (this.isLayerMember(gid, fromId)) this.handleGossip(topic, msg, sender, true);
+        }).catch(() => {});
+      }
+      return;
+    }
+
     if (msg.kind === "cursor" || msg.kind === "presence_ping") {
-      const prev = this.remotePeers.get(fromId) || { agentId: fromId, name: shortId(fromId), color: peerColor(fromId), role: "operator" };
+      const prev = this.remotePeers.get(fromId) || { agentId: fromId, name: shortId(fromId), color: peerColor(fromId), role: "operator", groups: new Set() };
       const updated = {
         ...prev,
-        name: msg.name || prev.name,
-        color: msg.color || prev.color,
-        role: msg.role || prev.role,
-        selectedCardId: msg.selectedCardId !== undefined ? msg.selectedCardId : prev.selectedCardId,
-        cursor: msg.kind === "cursor" ? { x: msg.x, y: msg.y } : prev.cursor,
+        agentId: fromId,
+        groups: new Set([...(prev.groups || []), gid]),
+        name: msg.name ? String(msg.name).slice(0, 48) : prev.name,
+        color: safeColor(msg.color, prev.color),
+        role: msg.role ? String(msg.role).slice(0, 24) : prev.role,
+        selectedCardId: msg.selectedCardId !== undefined ? (msg.selectedCardId === null ? null : String(msg.selectedCardId)) : prev.selectedCardId,
+        cursor: msg.kind === "cursor" ? { x: num(msg.x), y: num(msg.y) } : prev.cursor,
         lastSeen: Date.now()
       };
       this.remotePeers.set(fromId, updated);
       if (updated.role === "archivist") {
+        // Remember the archivist per group: files are only ever sent to an archivist that is a
+        // verified member of the card's own group.
+        this.archivistByGroup.set(gid, updated);
         this.archivistPeer = updated;
         document.getElementById("rail-archivist").textContent = `${updated.name} (online)`;
       }
@@ -2007,6 +2150,7 @@ const app = {
       } catch {}
     }
     if (anyChanged) this.renderAll();
+    await this.flushWriteBacks();
 
     // Poll P2P file transfers so incoming files immediately surface in banner & cards
     if (this.mode === "live") {
@@ -2040,22 +2184,53 @@ const app = {
         if (r.changed) { this.templates[tid] = r.merged; changed = true; }
       }
     } else if (key.startsWith("card:")) {
-      const cardId = val.id || key.slice(5);
+      const cardId = String(val.id || key.slice(5));
+      val.id = cardId;
+      normalizeCard(val);
       val.layerId = val.layerId || layerId;
       const existing = this.cards.get(cardId);
+
+      // A record from a layer other than the card's current home: it only counts if it is a
+      // NEWER claim that the card lives there (i.e. the card was moved there). Stale copies left
+      // in a layer the card moved out of are ignored; if one is still alive (an old-layer-only
+      // member edited it concurrently with the move), replace it with a content-free tombstone.
+      if (existing && existing.layerId !== layerId) {
+        const rc = val.fieldClocks?.layerId || cardFallbackClock(val);
+        const lc = existing.fieldClocks?.layerId || cardFallbackClock(existing);
+        if (val.deleted || val.layerId !== layerId || compareClock(rc, lc) <= 0) {
+          if (!val.deleted && this.canWriteBack()) {
+            this.queueWriteBack(layerId, key, () => this.makeCardTombstone(cardId, layerId));
+          }
+          document.getElementById("rail-clock").textContent = String(this.lamport);
+          return false;
+        }
+      }
+
       const r = mergeCardCRDT(existing, val);
       if (r.changed || !existing) {
         this.cards.set(cardId, r.merged);
         changed = true;
       }
+      // The x0x store keeps only the LAST write of a key, so a concurrent write by another peer
+      // (or the Archivist) can replace a value that contained our edits. If our merged card holds
+      // anything the stored value lacks, write the merge back so the store converges.
+      const m = this.cards.get(cardId);
+      if (existing && m && m.layerId === layerId && !(m.deleted && val.deleted) &&
+          this.canWriteBack() && cardFingerprint(m) !== cardFingerprint(val)) {
+        this.queueWriteBack(layerId, key, () => this.cards.get(cardId));
+      }
     } else if (key.startsWith("edge:")) {
-      const edgeId = val.id || key.slice(5);
+      const edgeId = String(val.id || key.slice(5));
+      val.id = edgeId;
       val.layerId = val.layerId || layerId;
       const existing = this.edges.get(edgeId);
       const r = mergeGenericCRDT(existing, val);
       if (r.changed || !existing) {
         this.edges.set(edgeId, r.merged);
         changed = true;
+      } else if (existing.layerId === layerId && this.canWriteBack() && stableStringify(existing) !== stableStringify(val)) {
+        // Our edge version wins but the store holds an older one: write ours back.
+        this.queueWriteBack(layerId, key, () => this.edges.get(edgeId));
       }
     } else if (key.startsWith("snapshot:")) {
       const sid = val.id || key.slice(9);
@@ -2066,6 +2241,41 @@ const app = {
     }
     document.getElementById("rail-clock").textContent = String(this.lamport);
     return changed;
+  },
+
+  /* ---------- CONVERGENCE WRITE-BACK ---------- */
+  _writeBacks: new Map(), // `${layerId}::${key}` -> { layerId, key, get }
+
+  canWriteBack() {
+    return !this.readOnly && !!this.client && !this.simulateOffline && (this.mode === "live" || this.mode === "mock");
+  },
+
+  queueWriteBack(layerId, key, get) {
+    if (!this.layers.some(l => l.groupId === layerId)) return;
+    this._writeBacks.set(`${layerId}::${key}`, { layerId, key, get });
+  },
+
+  async flushWriteBacks() {
+    if (!this._writeBacks.size || !this.canWriteBack()) return;
+    const items = Array.from(this._writeBacks.values());
+    this._writeBacks.clear();
+    for (const it of items) {
+      const value = it.get();
+      if (value) await this.persistKV(it.layerId, it.key, value);
+    }
+  },
+
+  /* A tombstone for a card in a layer it has left: no content, zero clocks on every field except
+   * `deleted`, so it can only ever hide the card from members of that layer. */
+  makeCardTombstone(cardId, layerId, clk = this.nextClock()) {
+    const zero = [0, 0, ""];
+    const tomb = {
+      id: cardId, layerId, deleted: true, attachments: [],
+      lamport: clk[0], updatedAt: clk[1], updatedBy: this.agentId,
+      fieldClocks: Object.fromEntries(CARD_MERGE_FIELDS.map(f => [f, zero]))
+    };
+    tomb.fieldClocks.deleted = clk;
+    return tomb;
   },
 
   async persistKV(layerId, key, value) {
@@ -2311,12 +2521,26 @@ const app = {
     card.updatedBy = this.agentId;
     card.authorName = this.displayName;
 
+    // Moving a card to another group layer. Both copies share the card ID, so peers who are in
+    // both groups merge them into one card. The tombstone left in the old layer therefore must:
+    //   - carry NO content (it would copy the card into the layer it is leaving), and
+    //   - never beat the live copy: every field clock is zero except `deleted` (= clk), while the
+    //     live copy's layerId/deleted are re-stamped with a strictly later clock (liveClk).
+    // Result, in any arrival order: members of both layers keep the card in the new layer;
+    // members of only the old layer see it deleted.
+    let tomb = null;
+    if (patch.layerId !== undefined && patch.layerId !== oldLayer) {
+      const liveClk = this.nextClock();
+      card.deleted = false;
+      card.fieldClocks.layerId = liveClk;
+      card.fieldClocks.deleted = liveClk;
+      card.lamport = liveClk[0];
+      card.updatedAt = liveClk[1];
+      tomb = this.makeCardTombstone(card.id, oldLayer, clk);
+    }
+
     if (persist) {
-      if (patch.layerId && patch.layerId !== oldLayer) {
-        // Tombstone in old layer, write fresh in new layer
-        const tomb = { ...structuredClone(card), layerId: oldLayer, deleted: true, fieldClocks: { ...card.fieldClocks, deleted: clk } };
-        this.persistKV(oldLayer, `card:${card.id}`, tomb);
-      }
+      if (tomb) this.persistKV(oldLayer, `card:${card.id}`, tomb);
       this.persistKV(card.layerId, `card:${card.id}`, card);
     }
     if (render) this.renderAll();
@@ -2503,7 +2727,7 @@ const app = {
 
   async ensureAttachmentCached(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     if (!att) return null;
     let cached = this._fileBlobCache.get(attId);
     if (cached?.b64) return cached;
@@ -2574,7 +2798,7 @@ const app = {
 
   async sendAttachmentP2P(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     if (!att) return;
     if (this.mode !== "live") return this.toast("Direct x0x file transfer requires Live x0xd mode.", "warn");
 
@@ -2627,7 +2851,7 @@ const app = {
 
   async pinAttachmentDirectWallet(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     const cached = await this.ensureAttachmentCached(cardId, attId);
     if (!att || !cached) return this.toast("File bytes not on this machine — re-drop file on this card or ask peer to Send P2P.", "warn");
     if (!this.bridgeUrl) {
@@ -2635,6 +2859,7 @@ const app = {
     }
     try {
       att.pinStatus = "pending";
+      att.updatedAt = Date.now();
       this.updateCardFields(cardId, { attachments: [...card.attachments] });
       this.toast(`Uploading "${att.name}" to Autonomi via local wallet...`, "ok");
       const res = await fetch(`${this.bridgeUrl}/api/autonomi/upload`, {
@@ -2653,6 +2878,7 @@ const app = {
       this.toast(`Pinned to Autonomi! Data Map: ${shortId(data.dataMap)}`, "ok");
     } catch (err) {
       att.pinStatus = "local";
+      att.updatedAt = Date.now();
       this.updateCardFields(cardId, { attachments: [...card.attachments] });
       this.toast(`Autonomi upload error: ${err.message}`, "err");
     }
@@ -2660,15 +2886,17 @@ const app = {
 
   async requestArchivistPin(cardId, attId, silent = false) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     const layer = this.layers.find(l => l.groupId === card?.layerId);
     if (!att || !layer || !this.client) return;
 
     const cached = await this.ensureAttachmentCached(cardId, attId);
     let transferId = att.transferId || null;
 
-    // If Archivist is known and local bridge exists, also initiate direct x0x file transfer to Archivist
-    if (this.archivistPeer && this.bridgeUrl && cached && this.mode === "live") {
+    // If a verified Archivist is online IN THIS CARD'S GROUP and the local bridge exists, also send
+    // the file directly to it. Never send to an archivist known only from another group.
+    const archivist = this.archivistByGroup.get(layer.groupId);
+    if (archivist && this.isLayerMember(layer.groupId, archivist.agentId) && this.bridgeUrl && cached && this.mode === "live") {
       try {
         const sr = await fetch(`${this.bridgeUrl}/api/stage-file`, {
           method: "POST",
@@ -2678,7 +2906,7 @@ const app = {
         const staged = await sr.json();
         if (sr.ok) {
           const tx = await this.client.sendFile({
-            agent_id: this.archivistPeer.agentId, filename: att.name, size: att.size, sha256: att.sha256, path: staged.path
+            agent_id: archivist.agentId, filename: att.name, size: att.size, sha256: att.sha256, path: staged.path
           });
           transferId = tx.transfer_id;
         }
@@ -2717,7 +2945,8 @@ const app = {
 
   /* ---------- SNAPSHOT & AUTONOMI EXPORT ---------- */
   buildSnapshotPayload(note = "") {
-    const visibleCards = Array.from(this.cards.values()).filter(c => !c.deleted);
+    const visibleCards = Array.from(this.cards.values()).filter(c => !c.deleted)
+      .map(c => ({ ...c, attachments: (c.attachments || []).filter(a => !a.removed) }));
     const visibleEdges = Array.from(this.edges.values()).filter(e => !e.deleted);
     return {
       schema: "x0x-spatial-canvas-snapshot/v1",
@@ -2735,10 +2964,19 @@ const app = {
 
   buildFrozenHTMLString(snapPayload) {
     const docHtml = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
-    const safeJson = JSON.stringify(snapPayload).replace(/<\/script>/gi, "<\\/script>");
+    // Escape every less-than, greater-than and ampersand (plus U+2028/U+2029) so peer-supplied
+    // text can never close the snapshot script element or trigger HTML-comment double-escape
+    // tricks. JSON.parse decodes these backslash-u escapes back to the original characters.
+    const safeJson = JSON.stringify(snapPayload)
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e")
+      .replace(/&/g, "\\u0026")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+    // Function replacement: a string replacement would interpret $&, $' and $` inside card text.
     return docHtml.replace(
       /<script id="x0x-canvas-snapshot" type="application\/json">[\s\S]*?<\/script>/,
-      `<script id="x0x-canvas-snapshot" type="application/json">${safeJson}<\/script>`
+      () => `<script id="x0x-canvas-snapshot" type="application/json">${safeJson}<\/script>`
     );
   },
 
@@ -3048,6 +3286,67 @@ const app = {
   setupCanvasInteractions() {
     const vp = document.getElementById("canvas-view");
 
+    // Delegated UI actions. Rendered markup carries only data-act / data-a / data-b attributes;
+    // values are read back from the DOM as plain strings and dispatched through this fixed
+    // allowlist, so peer-supplied IDs are never evaluated as code.
+    const UI_ACTIONS = {
+      addCard: (a, b) => this.addCard(a, null, null, b ? { status: b } : {}),
+      selectCard: a => this.selectCard(a),
+      claimAgentCard: a => this.claimAgentCard(a),
+      lockAgentCard: a => this.lockAgentCard(a),
+      removeAttachment: (a, b) => this.removeAttachment(a, b),
+      viewAttachment: (a, b) => this.viewAttachment(a, b),
+      downloadAttachment: (a, b) => this.downloadAttachment(a, b),
+      sendAttachmentP2P: (a, b) => this.sendAttachmentP2P(a, b),
+      pinAttachmentDirectWallet: (a, b) => this.pinAttachmentDirectWallet(a, b),
+      requestArchivistPin: (a, b) => this.requestArchivistPin(a, b),
+      acceptIncomingTransfer: a => this.acceptIncomingTransfer(a),
+      rejectIncomingTransfer: a => this.rejectIncomingTransfer(a),
+      viewTransferFile: a => this.viewTransferFile(a),
+      downloadTransferFile: a => this.downloadTransferFile(a),
+      toggleLinkMode: a => this.toggleLinkMode(a),
+      deleteEdge: a => this.deleteEdge(a),
+      deleteCard: a => this.deleteCard(a),
+      setActiveWriteLayer: a => this.setActiveWriteLayer(a),
+      setTargetLayerInModal: a => { this.setActiveWriteLayer(a); this.renderGroupsModal(); },
+      copyLayerInvite: a => this.copyLayerInvite(a),
+      leaveGroupLayer: a => this.leaveGroupLayer(a)
+    };
+    document.addEventListener("click", (e) => {
+      const el = e.target.closest?.("[data-act]");
+      if (!el || el.disabled || el.type === "checkbox") return;
+      const fn = Object.prototype.hasOwnProperty.call(UI_ACTIONS, el.dataset.act) ? UI_ACTIONS[el.dataset.act] : null;
+      if (!fn) return;
+      // closest() picks the innermost [data-act], so e.g. "Claim" inside a Kanban card
+      // doesn't also select the card (replaces the old inline event.stopPropagation()).
+      fn(el.dataset.a || "", el.dataset.b || "");
+    });
+    document.addEventListener("change", (e) => {
+      const el = e.target;
+      if (el?.dataset?.act === "toggleLayerVisible") this.toggleLayerVisible(el.dataset.a || "", el.checked);
+    });
+
+    // Kanban drag & drop (delegated; card IDs come from data attributes, not inline JS)
+    const kb = document.getElementById("kanban-board");
+    kb.addEventListener("dragstart", (e) => {
+      const c = e.target.closest?.(".kanban-card[data-card-id]");
+      if (c) e.dataTransfer.setData("text/plain", c.dataset.cardId);
+    });
+    kb.addEventListener("dragover", (e) => {
+      const col = e.target.closest?.(".kanban-col");
+      if (!col) return;
+      e.preventDefault();
+      col.classList.add("drag-over");
+    });
+    kb.addEventListener("dragleave", (e) => {
+      const col = e.target.closest?.(".kanban-col");
+      if (col && !col.contains(e.relatedTarget)) col.classList.remove("drag-over");
+    });
+    kb.addEventListener("drop", (e) => {
+      const col = e.target.closest?.(".kanban-col");
+      if (col) this.onKanbanDrop(e, col.dataset.status || "", col);
+    });
+
     vp.addEventListener("wheel", (e) => {
       e.preventDefault();
       const rect = vp.getBoundingClientRect();
@@ -3306,8 +3605,8 @@ const app = {
     const tpl = this.getActiveTemplate();
     const btns = document.getElementById("card-type-buttons");
     btns.innerHTML = tpl.cardTypes.map(ct => `
-      <button class="type-btn" ${this.readOnly ? "disabled" : ""} onclick="app.addCard('${escHtml(ct.id)}')">
-        <span class="type-swatch" style="background:${escHtml(ct.color)}"></span>
+      <button class="type-btn" ${this.readOnly ? "disabled" : ""} ${uiAct("addCard", ct.id)}>
+        <span class="type-swatch" style="background:${safeColor(ct.color)}"></span>
         <span>${escHtml(ct.icon || "")} ${escHtml(ct.label)}</span>
       </button>
     `).join("");
@@ -3332,8 +3631,8 @@ const app = {
       const peerTag = mc > 1 ? `👥${mc}` : "👤1";
       return `
         <div class="layer-item ${isWrite ? "active-write" : ""}">
-          <input type="checkbox" ${l.visible ? "checked" : ""} onchange="app.toggleLayerVisible('${escHtml(l.groupId)}', this.checked)" title="Toggle layer visibility">
-          <span class="layer-name" onclick="app.setActiveWriteLayer('${escHtml(l.groupId)}')" title="${escHtml(l.name)} (${mc} member(s), id ${escHtml(l.groupId.slice(0, 10))}…) — Click to set as target layer for new cards">
+          <input type="checkbox" ${l.visible ? "checked" : ""} ${uiAct("toggleLayerVisible", l.groupId)} title="Toggle layer visibility">
+          <span class="layer-name" ${uiAct("setActiveWriteLayer", l.groupId)} title="${escHtml(l.name)} (${mc} member(s), id ${escHtml(l.groupId.slice(0, 10))}…) — Click to set as target layer for new cards">
             ${l.role === "restricted" ? "🔒 " : "🌐 "}${escHtml(l.name)}
           </span>
           <span class="layer-badge" title="${mc} group member(s)" style="${mc > 1 ? "color:#6ee7b7;border:1px solid rgba(16,185,129,0.4);" : ""}">${peerTag}</span>
@@ -3364,7 +3663,7 @@ const app = {
     strip.innerHTML = items.map(p => {
       const init = (p.name || "?").slice(0, 2).toUpperCase();
       const badge = p.role === "archivist" ? "🤖" : init;
-      return `<div class="peer-avatar" style="background:${escHtml(p.color)}" title="${escHtml(p.name)} (${escHtml(p.role)})">${escHtml(badge)}</div>`;
+      return `<div class="peer-avatar" style="background:${safeColor(p.color)}" title="${escHtml(p.name)} (${escHtml(p.role)})">${escHtml(badge)}</div>`;
     }).join("");
   },
 
@@ -3400,8 +3699,10 @@ const app = {
       el.style.width = `${card.w || 275}px`;
       el.style.height = `${card.h || 195}px`;
       if (rPeer && this.selectedCardId !== card.id) {
-        el.style.boxShadow = `0 0 0 2px ${rPeer.color}, var(--shadow)`;
+        el.style.boxShadow = `0 0 0 2px ${safeColor(rPeer.color)}, var(--shadow)`;
       }
+      const cardColor = safeColor(card.color, safeColor(ct.color, "#38bdf8"));
+      const stColor = safeColor(st.color);
 
       const fieldChips = Object.entries(card.customFields || {})
         .filter(([, v]) => v !== "" && v !== null && v !== undefined)
@@ -3410,22 +3711,22 @@ const app = {
 
       const tagChips = (card.tags || []).map(t => `<span class="tag-chip">#${escHtml(t)}</span>`).join("");
 
-      const attChips = (card.attachments || []).map(a => {
+      const attChips = (card.attachments || []).filter(a => !a.removed).map(a => {
         const cls = a.pinStatus === "pinned" || a.pinStatus === "simulated" ? "pinned" : a.pinStatus === "pending" ? "pending" : "";
         const icon = a.dataMap ? "🌐" : a.pinStatus === "queued-offline" ? "📷" : "📎";
-        return `<span class="att-mini ${cls}" title="${escHtml(a.dataMap || a.sha256 || a.name)}">${icon} ${escHtml(a.name.slice(0, 16))}${a.dataMap ? " ✓ANT" : ""}</span>`;
+        return `<span class="att-mini ${cls}" title="${escHtml(a.dataMap || a.sha256 || a.name)}">${icon} ${escHtml(String(a.name ?? "").slice(0, 16))}${a.dataMap ? " ✓ANT" : ""}</span>`;
       }).join("");
 
       const timeStr = new Date(card.updatedAt || card.createdAt || Date.now()).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
       el.innerHTML = `
-        ${rPeer ? `<div class="remote-sel-badge" style="background:${escHtml(rPeer.color)}">${escHtml(rPeer.name)}</div>` : ""}
-        <div class="card-accent" style="background:${escHtml(card.color || ct.color)}"></div>
+        ${rPeer ? `<div class="remote-sel-badge" style="background:${safeColor(rPeer.color)}">${escHtml(rPeer.name)}</div>` : ""}
+        <div class="card-accent" style="background:${cardColor}"></div>
         <div class="card-header">
           <input type="checkbox" ${card.checked ? "checked" : ""} ${this.readOnly ? "disabled" : ""} title="Toggle complete">
-          <span class="card-type-pill" style="color:${escHtml(card.color || ct.color)}">${escHtml(ct.icon || "")} ${escHtml(ct.label)}</span>
+          <span class="card-type-pill" style="color:${cardColor}">${escHtml(ct.icon || "")} ${escHtml(ct.label)}</span>
           ${layer?.role === "restricted" ? `<span class="card-layer-lock" title="Restricted Layer: ${escHtml(layer.name)}">🔒</span>` : ""}
-          <span class="card-status-pill" style="color:${escHtml(st.color)};border-color:${escHtml(st.color)}55">${escHtml(st.label)}</span>
+          <span class="card-status-pill" style="color:${stColor};border-color:${stColor.length === 7 ? stColor + "55" : stColor}">${escHtml(st.label)}</span>
         </div>
         <div class="card-title">${escHtml(card.title)}</div>
         <div class="card-body">${renderMarkdown(card.body)}</div>
@@ -3518,12 +3819,15 @@ const app = {
       const a = this.cards.get(edge.from), b = this.cards.get(edge.to);
       if (!a || !b) continue;
 
-      const ax = a.x + (a.w || 275) / 2, ay = a.y + (a.h || 195) / 2;
-      const bx = b.x + (b.w || 275) / 2, by = b.y + (b.h || 195) / 2;
+      // num(): coordinates are interpolated into SVG markup below, so they must be real numbers
+      const aw = num(a.w, 275) || 275, ah = num(a.h, 195) || 195;
+      const bw = num(b.w, 275) || 275, bh = num(b.h, 195) || 195;
+      const ax = num(a.x) + aw / 2, ay = num(a.y) + ah / 2;
+      const bx = num(b.x) + bw / 2, by = num(b.y) + bh / 2;
 
       // Compute intersection point at target card border so arrowhead is clearly visible!
       const dx = bx - ax, dy = by - ay;
-      const hw = (b.w || 275) / 2 + 4, hh = (b.h || 195) / 2 + 4;
+      const hw = bw / 2 + 4, hh = bh / 2 + 4;
       const scale = Math.max(Math.abs(dx) / hw, Math.abs(dy) / hh, 1);
       const tx = bx - dx / scale, ty = by - dy / scale;
 
@@ -3533,8 +3837,8 @@ const app = {
       const d = `M ${ax} ${ay} Q ${cx} ${cy} ${tx} ${ty}`;
 
       const isSel = this.selectedEdgeId === edge.id;
-      const stroke = isSel ? "#38bdf8" : (edge.color || "#64748b");
-      const lbl = edge.label || "";
+      const stroke = isSel ? "#38bdf8" : safeColor(edge.color);
+      const lbl = String(edge.label ?? "");
       const lblW = Math.max(44, lbl.length * 6.8 + 16);
       const lx = 0.25 * ax + 0.5 * cx + 0.25 * tx;
       const ly = 0.25 * ay + 0.5 * cy + 0.25 * ty;
@@ -3543,7 +3847,7 @@ const app = {
       grp.setAttribute("class", `edge-group ${isSel ? "selected" : ""}`);
       grp.innerHTML = `
         <path class="edge-hit" d="${d}"/>
-        <path class="edge-path" d="${d}" stroke="${escHtml(stroke)}" ${edge.directed !== false ? `marker-end="url(#${isSel ? "arrow-selected" : "arrow-default"})"` : ""}/>
+        <path class="edge-path" d="${d}" stroke="${stroke}"${edge.directed !== false ? `marker-end="url(#${isSel ? "arrow-selected" : "arrow-default"})"` : ""}/>
         <rect class="edge-label-bg" x="${lx - lblW / 2}" y="${ly - 10}" width="${lblW}" height="20"/>
         <text class="edge-label-txt" x="${lx}" y="${ly}">${escHtml(lbl)}</text>
       `;
@@ -3564,10 +3868,11 @@ const app = {
       if (!p.cursor) continue;
       const div = document.createElement("div");
       div.className = "remote-cursor";
-      div.style.transform = `translate(${p.cursor.x}px, ${p.cursor.y}px)`;
+      div.style.transform = `translate(${num(p.cursor.x)}px, ${num(p.cursor.y)}px)`;
+      const pc = safeColor(p.color);
       div.innerHTML = `
-        <svg width="16" height="16" viewBox="0 0 16 16"><path d="M0 0 L14 6 L8 8 L6 14 Z" fill="${escHtml(p.color)}" stroke="#090d16" stroke-width="1"/></svg>
-        <div class="remote-cursor-label" style="background:${escHtml(p.color)}">${escHtml(p.name)}</div>
+        <svg width="16" height="16" viewBox="0 0 16 16"><path d="M0 0 L14 6 L8 8 L6 14 Z" fill="${pc}" stroke="#090d16" stroke-width="1"/></svg>
+        <div class="remote-cursor-label" style="background:${pc}">${escHtml(p.name)}</div>
       `;
       layer.appendChild(div);
     }
@@ -3581,13 +3886,10 @@ const app = {
     board.innerHTML = tpl.statuses.map(st => {
       const colCards = visible.filter(c => c.status === st.id);
       return `
-        <div class="kanban-col" data-status="${escHtml(st.id)}"
-             ondragover="event.preventDefault();this.classList.add('drag-over')"
-             ondragleave="this.classList.remove('drag-over')"
-             ondrop="app.onKanbanDrop(event, '${escHtml(st.id)}', this)">
+        <div class="kanban-col" data-status="${escHtml(st.id)}">
           <div class="kanban-col-head">
             <span style="display:flex;align-items:center;gap:7px;">
-              <span class="type-swatch" style="background:${escHtml(st.color)}"></span>
+              <span class="type-swatch" style="background:${safeColor(st.color)}"></span>
               ${escHtml(st.label)}
             </span>
             <span class="layer-badge">${colCards.length}</span>
@@ -3597,10 +3899,10 @@ const app = {
               const ct = tpl.cardTypes.find(t => t.id === c.type) || {};
               return `
                 <div class="kanban-card ${this.selectedCardId === c.id ? "selected" : ""}"
-                     style="border-left-color:${escHtml(c.color || ct.color || "#38bdf8")}"
+                     style="border-left-color:${safeColor(c.color, safeColor(ct.color, "#38bdf8"))}"
                      draggable="${!this.readOnly}"
-                     ondragstart="event.dataTransfer.setData('text/plain','${escHtml(c.id)}')"
-                     onclick="app.selectCard('${escHtml(c.id)}')">
+                     data-card-id="${escHtml(c.id)}"
+                     ${uiAct("selectCard", c.id)}>
                   <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-2);margin-bottom:3px;">
                     <span>${escHtml(ct.icon || "")} ${escHtml(ct.label || c.type)}</span>
                     <span>${escHtml(c.authorName || "")}</span>
@@ -3609,12 +3911,12 @@ const app = {
                   <div style="font-size:11.5px;color:var(--text-2);max-height:54px;overflow:hidden;">${renderMarkdown(c.body)}</div>
                   ${tpl.syncTaskList && !this.readOnly ? `
                     <div style="margin-top:6px;display:flex;gap:5px;">
-                      <button class="sm" onclick="event.stopPropagation();app.claimAgentCard('${escHtml(c.id)}')">⚡ Claim</button>
-                      <button class="sm success" onclick="event.stopPropagation();app.lockAgentCard('${escHtml(c.id)}')">✓ Lock</button>
+                      <button class="sm" ${uiAct("claimAgentCard", c.id)}>⚡ Claim</button>
+                      <button class="sm success" ${uiAct("lockAgentCard", c.id)}>✓ Lock</button>
                     </div>` : ""}
                 </div>`;
             }).join("")}
-            ${!this.readOnly ? `<button class="ghost sm" style="justify-content:center;" onclick="app.addCard('${escHtml(tpl.cardTypes[0]?.id || "note")}', null, null, {status:'${escHtml(st.id)}'})">+ Add Card</button>` : ""}
+            ${!this.readOnly ? `<button class="ghost sm" style="justify-content:center;" ${uiAct("addCard", tpl.cardTypes[0]?.id || "note", st.id)}>+ Add Card</button>` : ""}
           </div>
         </div>`;
     }).join("");
@@ -3662,17 +3964,17 @@ const app = {
       const ts = c.customFields?.eventDate || new Date(c.createdAt || Date.now()).toLocaleString();
       const relCount = Array.from(this.edges.values()).filter(e => !e.deleted && (e.from === c.id || e.to === c.id)).length;
       return `
-        <div class="timeline-row" style="border-left-color:${escHtml(c.color || ct.color || "#38bdf8")}" onclick="app.selectCard('${escHtml(c.id)}')">
+        <div class="timeline-row" style="border-left-color:${safeColor(c.color, safeColor(ct.color, "#38bdf8"))}" ${uiAct("selectCard", c.id)}>
           <div class="timeline-time">
             <div>${escHtml(ts)}</div>
-            <div style="margin-top:4px;color:${escHtml(st.color)};font-weight:600;">${escHtml(st.label)}</div>
+            <div style="margin-top:4px;color:${safeColor(st.color)};font-weight:600;">${escHtml(st.label)}</div>
             <div style="margin-top:3px;">${escHtml(c.authorName || shortId(c.createdBy))}</div>
           </div>
           <div>
             <div style="font-weight:700;font-size:14px;margin-bottom:4px;">${escHtml(ct.icon || "")} ${escHtml(c.title)}</div>
             <div class="card-body" style="padding:0;">${renderMarkdown(c.body)}</div>
             <div style="margin-top:6px;font-size:11px;color:var(--text-3);">
-              ${relCount} edge(s) · ${(c.attachments || []).length} attachment(s) · ${(c.tags || []).map(t => `#${t}`).join(" ")}
+              ${relCount} edge(s) · ${(c.attachments || []).filter(a => !a.removed).length} attachment(s) · ${(c.tags || []).map(t => `#${escHtml(t)}`).join(" ")}
             </div>
           </div>
         </div>`;
@@ -3735,7 +4037,7 @@ const app = {
         </div>
         <div class="field-group">
           <label>Accent Color</label>
-          <input type="color" id="ins-color" value="${escHtml(card.color || "#38bdf8")}" style="height:32px;padding:2px;" ${dis}>
+          <input type="color" id="ins-color" value="${safeColor(card.color, "#38bdf8")}"style="height:32px;padding:2px;" ${dis}>
         </div>
       </div>
       <div class="field-group">
@@ -3773,7 +4075,7 @@ const app = {
           </div>
           <input id="ins-file-input" type="file" multiple style="display:none">` : ""}
         <div id="ins-att-list" style="display:flex;flex-direction:column;gap:6px;">
-          ${(card.attachments || []).map(a => {
+          ${(card.attachments || []).filter(a => !a.removed).map(a => {
             const cached = this._fileBlobCache.get(a.id);
             const prevUrl = cached?.previewUrl;
             const matchTx = this.findMatchingTransfer(a);
@@ -3788,21 +4090,21 @@ const app = {
                 <span class="att-name" title="${escHtml(a.name)}">${escHtml(a.name)}</span>
                 <span style="display:flex;align-items:center;gap:4px;">
                   <span class="layer-badge">${formatBytes(a.size)}</span>
-                  ${!this.readOnly ? `<button class="ghost sm" style="padding:1px 5px;" title="Remove attachment" onclick="app.removeAttachment('${escHtml(card.id)}','${escHtml(a.id)}')">✕</button>` : ""}
+                  ${!this.readOnly ? `<button class="ghost sm" style="padding:1px 5px;" title="Remove attachment" ${uiAct("removeAttachment", card.id, a.id)}>✕</button>` : ""}
                 </span>
               </div>
-              ${prevUrl ? `<img src="${escHtml(prevUrl)}" alt="${escHtml(a.name)}" onclick="app.viewAttachment('${escHtml(card.id)}','${escHtml(a.id)}')" style="cursor:pointer;width:100%;max-height:130px;object-fit:cover;border-radius:5px;border:1px solid var(--border);margin:2px 0;" title="Click to enlarge">` : ""}
+              ${prevUrl ? `<img src="${escHtml(prevUrl)}" alt="${escHtml(a.name)}" ${uiAct("viewAttachment", card.id, a.id)} style="cursor:pointer;width:100%;max-height:130px;object-fit:cover;border-radius:5px;border:1px solid var(--border);margin:2px 0;" title="Click to enlarge">` : ""}
               <div style="font-size:10.5px;color:var(--text-3);font-family:var(--mono);">
                 sha256: ${escHtml((a.sha256 || "").slice(0, 18))}… ${a.exifStripped ? "· 🛡 EXIF stripped" : ""}
               </div>
               ${a.dataMap ? `<div class="mono-box">${escHtml(a.dataMap)}</div>` : `<div style="font-size:11px;color:var(--text-2);">Status: <strong>${escHtml(isCompleteLocal ? "received via P2P" : isIncomingPending ? "incoming P2P (pending accept)" : (a.pinStatus || "local"))}</strong></div>`}
               <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;">
-                ${isIncomingPending ? `<button class="sm success" onclick="app.acceptIncomingTransfer('${escHtml(matchTx.transfer_id)}')">📥 Accept P2P File</button>` : ""}
-                <button class="sm primary" onclick="app.viewAttachment('${escHtml(card.id)}','${escHtml(a.id)}')">👁 View</button>
-                <button class="sm" onclick="app.downloadAttachment('${escHtml(card.id)}','${escHtml(a.id)}')">⬇ Save</button>
-                ${!this.readOnly ? `<button class="sm" onclick="app.sendAttachmentP2P('${escHtml(card.id)}','${escHtml(a.id)}')">📤 Send P2P</button>` : ""}
-                ${!this.readOnly ? `<button class="sm success" onclick="app.pinAttachmentDirectWallet('${escHtml(card.id)}','${escHtml(a.id)}')">🌐 Pin Wallet</button>` : ""}
-                ${!this.readOnly ? `<button class="sm primary" onclick="app.requestArchivistPin('${escHtml(card.id)}','${escHtml(a.id)}')">🤖 #pin-request</button>` : ""}
+                ${isIncomingPending ? `<button class="sm success" ${uiAct("acceptIncomingTransfer", matchTx.transfer_id || matchTx.id)}>📥 Accept P2P File</button>` : ""}
+                <button class="sm primary" ${uiAct("viewAttachment", card.id, a.id)}>👁 View</button>
+                <button class="sm" ${uiAct("downloadAttachment", card.id, a.id)}>⬇ Save</button>
+                ${!this.readOnly ? `<button class="sm" ${uiAct("sendAttachmentP2P", card.id, a.id)}>📤 Send P2P</button>` : ""}
+                ${!this.readOnly ? `<button class="sm success" ${uiAct("pinAttachmentDirectWallet", card.id, a.id)}>🌐 Pin Wallet</button>` : ""}
+                ${!this.readOnly ? `<button class="sm primary" ${uiAct("requestArchivistPin", card.id, a.id)}>🤖 #pin-request</button>` : ""}
               </div>
               ${!canView && !isIncomingPending ? `<div style="font-size:10.5px;color:var(--text-3);">Tip: Click 👁 View if staged/received locally, or ask sender to click 📤 Send P2P.</div>` : ""}
             </div>`;
@@ -3811,25 +4113,25 @@ const app = {
       </div>
 
       <div class="panel-box">
-        <h4>Edges (${edges.length}) ${!this.readOnly ? `<button class="sm" onclick="app.toggleLinkMode('${escHtml(card.id)}')">+ Link</button>` : ""}</h4>
+        <h4>Edges (${edges.length}) ${!this.readOnly ? `<button class="sm" ${uiAct("toggleLinkMode", card.id)}>+ Link</button>` : ""}</h4>
         ${edges.map(e => {
           const otherId = e.from === card.id ? e.to : e.from;
           const other = this.cards.get(otherId);
           const dir = e.from === card.id ? "→" : "←";
           return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;">
             <span>${dir} <strong>${escHtml(e.label)}</strong> ${escHtml(other?.title || shortId(otherId))}</span>
-            ${!this.readOnly ? `<button class="ghost sm" onclick="app.deleteEdge('${escHtml(e.id)}')">✕</button>` : ""}
+            ${!this.readOnly ? `<button class="ghost sm" ${uiAct("deleteEdge", e.id)}>✕</button>` : ""}
           </div>`;
         }).join("") || `<div class="help-text">No connected edges.</div>`}
       </div>
 
       <div style="font-size:11px;color:var(--text-3);display:flex;flex-direction:column;gap:3px;">
         <div>ID: <span class="code-inline">${escHtml(card.id)}</span></div>
-        <div>Author: ${escHtml(card.authorName || shortId(card.createdBy))} · Clock: L${card.lamport || 0}</div>
+        <div>Author: ${escHtml(card.authorName || shortId(card.createdBy))} · Clock: L${escHtml(num(card.lamport))}</div>
         <div>Updated: ${new Date(card.updatedAt || card.createdAt).toLocaleString()}</div>
       </div>
 
-      ${!this.readOnly ? `<button class="danger" style="justify-content:center;" onclick="app.deleteCard('${escHtml(card.id)}')">🗑 Delete Card</button>` : ""}
+      ${!this.readOnly ? `<button class="danger" style="justify-content:center;" ${uiAct("deleteCard", card.id)}>🗑 Delete Card</button>` : ""}
     `;
 
     if (!this.readOnly) {
@@ -3918,8 +4220,8 @@ const app = {
         cls: "info",
         text: `📥 Incoming P2P File from ${peer}: "${tr.filename}" (${formatBytes(tr.total_size || tr.size || 0)}) — SHA-256 verified`,
         actions: `
-          <button class="sm success" onclick="app.acceptIncomingTransfer('${escHtml(tid)}')">✓ Accept File</button>
-          <button class="sm danger" onclick="app.rejectIncomingTransfer('${escHtml(tid)}')">✕ Reject</button>`
+          <button class="sm success" ${uiAct("acceptIncomingTransfer", tid)}>✓ Accept File</button>
+          <button class="sm danger" ${uiAct("rejectIncomingTransfer", tid)}>✕ Reject</button>`
       });
     }
     stack.innerHTML = banners.map(b => `
@@ -3992,9 +4294,9 @@ const app = {
           <div style="font-size:10.5px;color:var(--text-3);font-family:var(--mono);">${escHtml(l.groupId)}</div>
         </div>
         <div style="display:flex;gap:5px;">
-          <button class="sm" onclick="app.setActiveWriteLayer('${escHtml(l.groupId)}');app.renderGroupsModal()">Set Target</button>
-          <button class="sm primary" onclick="app.copyLayerInvite('${escHtml(l.groupId)}')">📋 Copy Invite</button>
-          ${this.layers.length > 1 && this.mode === "live" ? `<button class="sm danger" onclick="app.leaveGroupLayer('${escHtml(l.groupId)}')">Leave</button>` : ""}
+          <button class="sm" ${uiAct("setTargetLayerInModal", l.groupId)}>Set Target</button>
+          <button class="sm primary" ${uiAct("copyLayerInvite", l.groupId)}>📋 Copy Invite</button>
+          ${this.layers.length > 1 && this.mode === "live" ? `<button class="sm danger" ${uiAct("leaveGroupLayer", l.groupId)}>Leave</button>` : ""}
         </div>
       </div>`;
     }).join("") || `<p class="help-text">No active group layers.</p>`;
@@ -4049,11 +4351,11 @@ const app = {
           </div>
           <div style="display:flex;gap:4px;">
             ${isPending && isIn ? `
-              <button class="sm success" onclick="app.acceptIncomingTransfer('${escHtml(tid)}')">✓ Accept</button>
-              <button class="sm danger" onclick="app.rejectIncomingTransfer('${escHtml(tid)}')">✕ Reject</button>` : ""}
+              <button class="sm success" ${uiAct("acceptIncomingTransfer", tid)}>✓ Accept</button>
+              <button class="sm danger" ${uiAct("rejectIncomingTransfer", tid)}>✕ Reject</button>` : ""}
             ${isDone ? `
-              <button class="sm primary" onclick="app.viewTransferFile('${escHtml(tid)}')">👁 View</button>
-              <button class="sm" onclick="app.downloadTransferFile('${escHtml(tid)}')">⬇ Save</button>` : ""}
+              <button class="sm primary" ${uiAct("viewTransferFile", tid)}>👁 View</button>
+              <button class="sm" ${uiAct("downloadTransferFile", tid)}>⬇ Save</button>` : ""}
           </div>
         </div>`;
       }).join("") : `<div class="help-text">No active P2P file transfers.</div>`;
@@ -4075,7 +4377,7 @@ const app = {
 
   async resolveAttachmentBlob(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     if (!att) throw new Error("Attachment not found");
     const cached = this._fileBlobCache.get(attId);
     if (cached?.file) return { blob: cached.file, name: att.name, mime: att.mime || cached.file.type, sha256: att.sha256, exifStripped: att.exifStripped, path: null };
@@ -4113,7 +4415,11 @@ const app = {
     if (this.readOnly) return;
     const card = this.cards.get(cardId);
     if (!card) return;
-    const next = (card.attachments || []).filter(a => a.id !== attId);
+    // Keep a tombstone instead of dropping the entry: peers that still hold the attachment would
+    // otherwise merge it straight back. Removal wins over every other attachment state.
+    const next = (card.attachments || []).map(a => a.id === attId
+      ? { id: a.id, name: a.name, removed: true, updatedAt: Date.now(), removedBy: this.agentId }
+      : a);
     this.updateCardFields(cardId, { attachments: next });
     this.toast("Removed attachment from card.", "ok");
   },
@@ -4178,8 +4484,25 @@ const app = {
 
   async openFileViewer(fileInfo) {
     if (this._viewingFile?.blobUrl) URL.revokeObjectURL(this._viewingFile.blobUrl);
-    const blobUrl = URL.createObjectURL(fileInfo.blob);
-    this._viewingFile = { ...fileInfo, blobUrl };
+    const name = String(fileInfo.name || "file").toLowerCase();
+    const mime = String(fileInfo.mime || "").toLowerCase();
+
+    // The MIME type and filename come from peers. A blob: URL runs with THIS page's origin,
+    // so never let a peer choose the type we render (e.g. "evil.pdf" typed text/html inside
+    // the iframe, or application/xhtml+xml opened in a new tab). Force a known-safe type.
+    const RASTER = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+    const ext = (name.match(/\.([a-z0-9]+)$/) || [])[1] || "";
+    const isSvg = mime === "image/svg+xml" || ext === "svg";
+    const isRaster = !isSvg && (Object.values(RASTER).includes(mime) || ext in RASTER || mime.startsWith("image/"));
+    const isPdf = !isSvg && !isRaster && (mime === "application/pdf" || ext === "pdf");
+    let viewType = "application/octet-stream";
+    if (isSvg) viewType = "image/svg+xml";        // only ever shown via <img>, where scripts don't run
+    else if (isRaster) viewType = Object.values(RASTER).includes(mime) ? mime : (RASTER[ext] || "image/png");
+    else if (isPdf) viewType = "application/pdf";
+    const viewBlob = new Blob([fileInfo.blob], { type: viewType });
+    const blobUrl = URL.createObjectURL(viewBlob);
+    // Opening in a top-level tab is only allowed for raster images and PDFs.
+    this._viewingFile = { ...fileInfo, blobUrl, canOpenInTab: isRaster || isPdf };
 
     document.getElementById("fv-title").textContent = `📄 ${fileInfo.name}`;
     document.getElementById("fv-meta").textContent = [
@@ -4191,13 +4514,11 @@ const app = {
 
     const box = document.getElementById("fv-content");
     const openBtn = document.getElementById("fv-open-tab-btn");
-    const name = fileInfo.name.toLowerCase();
-    const mime = (fileInfo.mime || "").toLowerCase();
 
-    if (mime.startsWith("image/") || /\.(jpe?g|png|gif|webp|svg)$/.test(name)) {
-      openBtn.style.display = "inline-flex";
+    if (isSvg || isRaster) {
+      openBtn.style.display = isRaster ? "inline-flex" : "none";
       box.innerHTML = `<div style="text-align:center;"><img src="${escHtml(blobUrl)}" alt="${escHtml(fileInfo.name)}" style="max-width:100%;max-height:56vh;border-radius:6px;"></div>`;
-    } else if (mime === "application/pdf" || name.endsWith(".pdf")) {
+    } else if (isPdf) {
       openBtn.style.display = "inline-flex";
       box.innerHTML = `<iframe src="${escHtml(blobUrl)}" style="width:100%;height:56vh;border:none;border-radius:6px;background:#fff;"></iframe>`;
     } else if (name.endsWith(".md")) {
@@ -4212,14 +4533,14 @@ const app = {
       }
       box.innerHTML = `<pre style="margin:0;white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12px;color:var(--text-1);">${escHtml(txt)}</pre>`;
     } else {
-      openBtn.style.display = "inline-flex";
+      openBtn.style.display = "none";
       box.innerHTML = `<p class="help-text">Binary file (${escHtml(mime || "unknown type")}). Click <strong>⬇ Download File</strong> to open locally.</p>`;
     }
     this.openModal("file-viewer-modal");
   },
 
   openViewingFileInTab() {
-    if (this._viewingFile?.blobUrl) window.open(this._viewingFile.blobUrl, "_blank", "noopener");
+    if (this._viewingFile?.blobUrl && this._viewingFile.canOpenInTab) window.open(this._viewingFile.blobUrl, "_blank", "noopener");
   },
 
   downloadViewingFile() {
@@ -4273,7 +4594,7 @@ const app = {
       <div class="att-card" style="margin-bottom:6px;">
         <div class="att-card-top">
           <strong>${escHtml(s.title)}</strong>
-          <span class="layer-badge">${escHtml(s.mode)} · ${s.cardCount || 0} cards</span>
+          <span class="layer-badge">${escHtml(s.mode)} · ${escHtml(num(s.cardCount))} cards</span>
         </div>
         <div class="mono-box">${escHtml(s.dataMap)}</div>
         <div style="font-size:10.5px;color:var(--text-3);">By ${escHtml(s.publishedBy)} · ${new Date(s.publishedAt).toLocaleString()} · sha256:${escHtml((s.sha256 || "").slice(0, 12))}…</div>

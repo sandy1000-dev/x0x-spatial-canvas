@@ -35,7 +35,9 @@ function parseArgs(argv) {
     antBin: process.env.ANT_BIN || "ant",
     evmNetwork: process.env.ANT_EVM_NETWORK || "",
     workDir: path.join(os.tmpdir(), "x0x-archivist-staging"),
-    dryRun: false
+    dryRun: false,
+    maxBytes: 50 * 1024 * 1024,
+    maxPinsPerHour: 60
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -49,6 +51,8 @@ function parseArgs(argv) {
     else if (a === "--evm-network") args.evmNetwork = argv[++i];
     else if (a === "--work-dir") args.workDir = argv[++i];
     else if (a === "--dry-run") args.dryRun = true;
+    else if (a === "--max-bytes") args.maxBytes = Math.max(1, Number(argv[++i]) || args.maxBytes);
+    else if (a === "--max-pins-per-hour") args.maxPinsPerHour = Math.max(1, Number(argv[++i]) || args.maxPinsPerHour);
     else if (a === "--help" || a === "-h") {
       console.log(`
 x0x Spatial Canvas Archivist Agent
@@ -62,6 +66,11 @@ Options:
   --ant-bin <path>       Path to Autonomi CLI binary (default: ant)
   --evm-network <net>    Optional --evm-network flag passed to ant (e.g. arbitrum-one, arbitrum-sepolia, local)
   --dry-run              Simulate Autonomi Data Map generation without spending ANT
+  --max-bytes <n>        Largest payload the Archivist will pay to pin (default: 52428800 = 50 MiB)
+  --max-pins-per-hour <n> Per-member pin request limit (default: 60)
+
+Pin requests are only honoured from active members of the watched group(s), identified by
+the daemon-verified gossip origin (never by fields inside the request).
 `);
       process.exit(0);
     }
@@ -246,16 +255,71 @@ async function main() {
   }
 
   const processedRequests = new Set();
-  const pendingTransferPins = new Map(); // transferId -> pinReq
+  const pendingTransferPins = new Map(); // transferId -> { req, origin }
+  const pinHistory = new Map();          // origin agentId -> [timestamps] for rate limiting
+  const memberRefreshAt = new Map();     // groupId -> last on-demand refresh (ms)
 
-  async function processPinRequest(req) {
+  const transferSender = (tx) => tx?.remote_agent_id || tx?.sender || tx?.peer_id || tx?.agent_id || null;
+
+  async function isActiveMember(groupId, agentId) {
+    const grp = trackedGroups.get(groupId);
+    if (!grp || !agentId) return false;
+    if (grp.members.has(agentId)) return true;
+    // Someone may have joined since the last 4s refresh: re-check, at most every 3s per group.
+    if (Date.now() - (memberRefreshAt.get(groupId) || 0) < 3000) return false;
+    memberRefreshAt.set(groupId, Date.now());
+    try {
+      const mRes = await client.groupMembers(groupId);
+      grp.members = new Set((mRes.members || []).filter(m => m.state === "active").map(m => m.agent_id));
+    } catch {}
+    return grp.members.has(agentId);
+  }
+
+  function withinRateLimit(origin) {
+    const now = Date.now();
+    const recent = (pinHistory.get(origin) || []).filter(t => now - t < 3_600_000);
+    if (recent.length >= args.maxPinsPerHour) { pinHistory.set(origin, recent); return false; }
+    recent.push(now);
+    pinHistory.set(origin, recent);
+    return true;
+  }
+
+  /**
+   * Authorise a #pin-request before any work is done. `origin` is the publisher agent ID that
+   * x0xd reports on the gossip frame; fields inside the request (requesterAgentId, groupId, ...)
+   * are claims by the sender and are only accepted when they agree with the verified facts.
+   * Returns an error string to refuse, or null to accept.
+   */
+  async function authorisePinRequest(req, origin, topic) {
+    if (!origin) return "gossip frame carried no verified origin";
+    const m = /^x0x\.canvas\.(.+)\.pin$/.exec(String(topic || ""));
+    if (!m || m[1] !== req.groupId) return `topic ${topic} does not match request groupId`;
+    if (!trackedGroups.has(req.groupId)) return "group is not watched by this Archivist";
+    if (req.requesterAgentId && req.requesterAgentId !== origin) {
+      return `requesterAgentId ${String(req.requesterAgentId).slice(0, 10)}… does not match verified origin ${origin.slice(0, 10)}…`;
+    }
+    if (!(await isActiveMember(req.groupId, origin))) return `origin ${origin.slice(0, 10)}… is not an active member of the group`;
+    const declared = Number(req.size);
+    if (Number.isFinite(declared) && declared > args.maxBytes) return `declared size ${declared} exceeds --max-bytes ${args.maxBytes}`;
+    if (req.inlineBase64 && typeof req.inlineBase64 === "string" && req.inlineBase64.length * 0.75 > args.maxBytes + 4) {
+      return `inline payload exceeds --max-bytes ${args.maxBytes}`;
+    }
+    if (!withinRateLimit(origin)) return `rate limit exceeded (${args.maxPinsPerHour} pins/hour)`;
+    return null;
+  }
+
+  async function processPinRequest(req, origin, { resumed = false } = {}) {
     if (!req || req.tag !== "#pin-request" || !req.requestId) return;
-    if (processedRequests.has(req.requestId)) return;
+    if (!resumed) {
+      // Mark immediately so a duplicate gossip delivery can't start a second (paid) upload.
+      if (processedRequests.has(req.requestId)) return;
+      processedRequests.add(req.requestId);
+    }
 
     const grp = trackedGroups.get(req.groupId);
     if (!grp) return;
 
-    console.log(`[archivist] Received #pin-request ${req.requestId} for "${req.filename}" from ${req.requesterName || req.requesterAgentId?.slice(0, 10)}`);
+    console.log(`[archivist] Received #pin-request ${req.requestId} for "${req.filename}" from ${req.requesterName || "?"} (${origin.slice(0, 10)}…)`);
 
     // Resolve file bytes either from inlineBase64 or completed P2P file transfer
     let localFile = null;
@@ -263,6 +327,7 @@ async function main() {
       const safeName = path.basename(req.filename || `${req.requestId}.bin`).replace(/[^a-zA-Z0-9._-]/g, "_");
       localFile = path.join(args.workDir, `${req.requestId}-${safeName}`);
       const buf = Buffer.from(req.inlineBase64, "base64");
+      if (buf.length > args.maxBytes) throw new Error(`Inline payload ${buf.length} bytes exceeds --max-bytes`);
       const actualHash = crypto.createHash("sha256").update(buf).digest("hex");
       if (req.sha256 && actualHash !== req.sha256) {
         throw new Error(`SHA-256 mismatch on inline payload (expected ${req.sha256}, got ${actualHash})`);
@@ -273,19 +338,31 @@ async function main() {
       const tx = (txList.transfers || []).find(t => (t.transfer_id || t.id) === req.transferId);
       const st = String(tx?.status || tx?.state || "").toLowerCase();
       if (!tx || (st !== "complete" && st !== "completed")) {
-        pendingTransferPins.set(req.transferId, req);
+        pendingTransferPins.set(req.transferId, { req, origin });
         console.log(`[archivist] Waiting for P2P transfer ${req.transferId} to complete...`);
         return;
+      }
+      // The transfer must come from the same verified member who asked for the pin.
+      const sender = transferSender(tx);
+      if (sender && sender !== origin) {
+        throw new Error(`Transfer ${req.transferId} was sent by ${String(sender).slice(0, 10)}…, not the requester`);
       }
       localFile = tx.output_path || tx.local_path || tx.path;
       if (!localFile || !fs.existsSync(localFile)) {
         throw new Error(`Completed transfer ${req.transferId} has no accessible local file path`);
       }
+      const stat = fs.statSync(localFile);
+      if (stat.size > args.maxBytes) throw new Error(`Transfer file ${stat.size} bytes exceeds --max-bytes`);
+      if (req.sha256) {
+        const actualHash = crypto.createHash("sha256").update(fs.readFileSync(localFile)).digest("hex");
+        if (actualHash !== String(req.sha256).toLowerCase()) {
+          throw new Error(`SHA-256 mismatch on transferred file (expected ${req.sha256}, got ${actualHash})`);
+        }
+      }
     } else {
       throw new Error("Pin request has neither inlineBase64 nor transferId");
     }
 
-    processedRequests.add(req.requestId);
     const liveTopic = `x0x.canvas.${req.groupId}.live`;
 
     await client.publish(liveTopic, {
@@ -325,23 +402,33 @@ async function main() {
         });
       } else if (req.cardId && req.attachmentId) {
         const key = `card:${req.cardId}`;
-        const got = await client.storeGet(grp.storeId, key);
-        const card = JSON.parse(Buffer.from(got.value, "base64").toString("utf8"));
-        card.attachments = card.attachments || [];
-        let att = card.attachments.find(a => a.id === req.attachmentId);
-        if (!att) {
-          att = { id: req.attachmentId, name: req.filename, size: req.size, sha256: uploaded.sha256, mime: req.mime };
-          card.attachments.push(att);
+        const pinnedAt = Date.now();
+        const hasPin = (card) => (card.attachments || []).some(a => a.id === req.attachmentId && a.dataMap === uploaded.dataMap);
+        // The x0x store keeps only the last write of a key. Our read-modify-write only touches this
+        // one attachment (no card fields or clocks), and canvases write back merges that include
+        // it — but a concurrent write could still replace ours before anyone read it. So re-read
+        // after writing and re-apply the pin until it sticks.
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          const got = await client.storeGet(grp.storeId, key);
+          const card = JSON.parse(Buffer.from(got.value, "base64").toString("utf8"));
+          if (attempt > 1 && hasPin(card)) break;
+          card.attachments = Array.isArray(card.attachments) ? card.attachments : [];
+          let att = card.attachments.find(a => a.id === req.attachmentId);
+          if (!att) {
+            att = { id: req.attachmentId, name: req.filename, size: req.size, sha256: uploaded.sha256, mime: req.mime };
+            card.attachments.push(att);
+          }
+          att.dataMap = uploaded.dataMap;
+          att.pinStatus = uploaded.simulated ? "simulated" : "pinned";
+          att.pinnedBy = args.label;
+          att.updatedAt = Math.max(pinnedAt, Number(att.updatedAt) || 0);
+          await client.storePut(grp.storeId, key, card);
+          await client.publish(liveTopic, { kind: "sync_hint", agentId, key }).catch(() => {});
+          await new Promise(r => setTimeout(r, 2500));
+          const check = JSON.parse(Buffer.from((await client.storeGet(grp.storeId, key)).value, "base64").toString("utf8"));
+          if (hasPin(check)) break;
+          console.warn(`[archivist] Pin for ${req.attachmentId} was overwritten by a concurrent write — re-applying (attempt ${attempt})`);
         }
-        att.dataMap = uploaded.dataMap;
-        att.pinStatus = uploaded.simulated ? "simulated" : "pinned";
-        att.pinnedBy = args.label;
-        att.updatedAt = Date.now();
-        card.lamport = (card.lamport || 0) + 1;
-        card.updatedAt = Date.now();
-        card.updatedBy = agentId;
-        await client.storePut(grp.storeId, key, card);
-        await client.publish(liveTopic, { kind: "sync_hint", agentId, key, lamport: card.lamport });
         await client.publish(liveTopic, {
           kind: "pin_result", requestId: req.requestId, status: "pinned",
           cardId: req.cardId, attachmentId: req.attachmentId, filename: req.filename, dataMap: uploaded.dataMap, agentId
@@ -377,8 +464,17 @@ async function main() {
         const rawPayload = frame.payload || frame.data?.payload;
         if (!rawPayload) return;
         const payload = JSON.parse(Buffer.from(rawPayload, "base64").toString("utf8"));
-        if (payload.tag === "#pin-request" || payload.kind === "pin_request") {
-          await processPinRequest(payload);
+        if (payload && (payload.tag === "#pin-request" || payload.kind === "pin_request")) {
+          // `origin` is set by x0xd to the publisher's agent ID; anyone on the gossip network can
+          // publish to this topic, so it is the only trustworthy identity on the message.
+          const origin = frame.origin || frame.data?.origin || null;
+          const topic = frame.topic || frame.data?.topic;
+          const refusal = await authorisePinRequest(payload, origin, topic);
+          if (refusal) {
+            console.warn(`[archivist] Refused #pin-request ${String(payload.requestId || "?").slice(0, 40)}: ${refusal}`);
+            return;
+          }
+          await processPinRequest(payload, origin);
         }
       } catch (err) {
         console.error(`[archivist] Gossip handler error: ${err.message}`);
@@ -421,18 +517,21 @@ async function main() {
         const tid = tx.transfer_id || tx.id;
         const state = String(tx.status || tx.state || "").toLowerCase();
         const dir = String(tx.direction || "").toLowerCase();
-        const sender = tx.remote_agent_id || tx.sender || tx.peer_id || tx.agent_id;
+        const sender = transferSender(tx);
         if ((dir === "receiving" || dir === "incoming") && state === "pending") {
           const isMember = Array.from(trackedGroups.values()).some(g => g.members.has(sender));
-          if (isMember) {
+          const size = Number(tx.total_size ?? tx.size ?? 0);
+          if (isMember && size > args.maxBytes) {
+            console.warn(`[archivist] Not accepting transfer ${tid}: ${size} bytes exceeds --max-bytes`);
+          } else if (isMember) {
             console.log(`[archivist] Auto-accepting P2P file transfer ${tid} from group member ${sender?.slice(0, 10)}…`);
             await client.acceptTransfer(tid).catch(() => {});
           }
         }
         if ((state === "complete" || state === "completed") && pendingTransferPins.has(tid)) {
-          const req = pendingTransferPins.get(tid);
+          const { req, origin } = pendingTransferPins.get(tid);
           pendingTransferPins.delete(tid);
-          processPinRequest(req).catch(e => console.error("[archivist] Transfer pin error:", e.message));
+          processPinRequest(req, origin, { resumed: true }).catch(e => console.error("[archivist] Transfer pin error:", e.message));
         }
       }
     } catch {}

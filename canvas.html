@@ -1341,6 +1341,40 @@ function compareClock(a, b) {
 
 const CARD_MERGE_FIELDS = ["type", "title", "body", "x", "y", "w", "h", "status", "checked", "tags", "color", "customFields", "assignee", "deleted", "layerId"];
 
+/* JSON with sorted keys, so equal values always serialize identically (used for tie-breaks
+ * and to detect when our merged state differs from what the store holds). */
+function stableStringify(v) {
+  if (v === undefined) return "null";
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return "[" + v.map(stableStringify).join(",") + "]";
+  return "{" + Object.keys(v).filter(k => v[k] !== undefined).sort()
+    .map(k => JSON.stringify(k) + ":" + stableStringify(v[k])).join(",") + "}";
+}
+
+const cardFallbackClock = c => [c?.lamport || 0, c?.updatedAt || 0, c?.updatedBy || c?.createdBy || ""];
+
+/* Attachments merge by a single total order, so merging is order-independent (commutative,
+ * associative, idempotent) — required for write-back to converge instead of ping-ponging.
+ * A removal is final; a pinned Data Map beats an unpinned copy; otherwise the latest edit wins. */
+function attachmentRank(a) {
+  return a.pinStatus === "pinned" ? 4 : a.pinStatus === "simulated" ? 3 : a.pinStatus === "pending" ? 2 : 1;
+}
+function compareAttachments(a, b) {
+  const ka = [a.removed ? 1 : 0, a.dataMap ? 1 : 0, num(a.updatedAt), attachmentRank(a)];
+  const kb = [b.removed ? 1 : 0, b.dataMap ? 1 : 0, num(b.updatedAt), attachmentRank(b)];
+  for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] - kb[i];
+  const sa = stableStringify(a), sb = stableStringify(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/* The parts of a card peers must agree on (values only; clocks and bookkeeping excluded). */
+function cardFingerprint(c) {
+  const o = {};
+  for (const f of CARD_MERGE_FIELDS) o[f] = c?.[f] ?? null;
+  o.attachments = (c?.attachments || []).slice().sort((a, b) => String(a.id) < String(b.id) ? -1 : 1);
+  return stableStringify(o);
+}
+
 function mergeCardCRDT(local, remote) {
   if (!local) return { merged: structuredClone(remote), changed: true };
   if (!remote) return { merged: structuredClone(local), changed: false };
@@ -1348,13 +1382,16 @@ function mergeCardCRDT(local, remote) {
   out.fieldClocks = { ...(local.fieldClocks || {}) };
   let changed = false;
 
-  const fallbackLocal = [local.lamport || 0, local.updatedAt || 0, local.updatedBy || local.createdBy || ""];
-  const fallbackRemote = [remote.lamport || 0, remote.updatedAt || 0, remote.updatedBy || remote.createdBy || ""];
+  const fallbackLocal = cardFallbackClock(local);
+  const fallbackRemote = cardFallbackClock(remote);
 
   for (const field of CARD_MERGE_FIELDS) {
     const lc = local.fieldClocks?.[field] || fallbackLocal;
     const rc = remote.fieldClocks?.[field] || fallbackRemote;
-    if (compareClock(rc, lc) > 0) {
+    const cmp = compareClock(rc, lc);
+    // Equal clocks with different values (only possible for legacy/odd data) are broken by
+    // value, so every peer picks the same winner.
+    if (cmp > 0 || (cmp === 0 && stableStringify(remote[field]) > stableStringify(local[field]))) {
       out[field] = structuredClone(remote[field]);
       out.fieldClocks[field] = rc;
       changed = true;
@@ -1363,20 +1400,15 @@ function mergeCardCRDT(local, remote) {
     }
   }
 
-  // Merge attachments deterministically by attachment ID (preferring pinned Data Maps!)
+  // Merge attachments by ID using the total order above (removals are tombstones, not deletions
+  // from the array, so they propagate instead of being resurrected by peers who still hold them).
   const attMap = new Map();
   for (const a of (local.attachments || [])) attMap.set(a.id, structuredClone(a));
   for (const ra of (remote.attachments || [])) {
     const la = attMap.get(ra.id);
-    if (!la) {
+    if (!la || compareAttachments(ra, la) > 0) {
       attMap.set(ra.id, structuredClone(ra));
       changed = true;
-    } else {
-      const rank = s => s === "pinned" ? 4 : s === "simulated" ? 3 : s === "pending" ? 2 : 1;
-      if ((ra.dataMap && !la.dataMap) || rank(ra.pinStatus) > rank(la.pinStatus) || (ra.updatedAt || 0) > (la.updatedAt || 0)) {
-        attMap.set(ra.id, { ...la, ...ra });
-        changed = true;
-      }
     }
   }
   out.attachments = Array.from(attMap.values());
@@ -1395,7 +1427,9 @@ function mergeGenericCRDT(local, remote) {
   if (!remote) return { merged: structuredClone(local), changed: false };
   const lc = [local.lamport || 0, local.updatedAt || 0, local.updatedBy || local.createdBy || ""];
   const rc = [remote.lamport || 0, remote.updatedAt || 0, remote.updatedBy || remote.createdBy || ""];
-  if (compareClock(rc, lc) > 0) return { merged: structuredClone(remote), changed: true };
+  const cmp = compareClock(rc, lc);
+  // Ties broken by value so every peer picks the same winner.
+  if (cmp > 0 || (cmp === 0 && stableStringify(remote) > stableStringify(local))) return { merged: structuredClone(remote), changed: true };
   return { merged: structuredClone(local), changed: false };
 }
 
@@ -1926,6 +1960,7 @@ const app = {
       if (layer) {
         this.applyRemoteKV(layer.groupId, key, val);
         this.renderAll();
+        this.flushWriteBacks().catch(() => {});
       }
     };
 
@@ -2115,6 +2150,7 @@ const app = {
       } catch {}
     }
     if (anyChanged) this.renderAll();
+    await this.flushWriteBacks();
 
     // Poll P2P file transfers so incoming files immediately surface in banner & cards
     if (this.mode === "live") {
@@ -2153,10 +2189,35 @@ const app = {
       normalizeCard(val);
       val.layerId = val.layerId || layerId;
       const existing = this.cards.get(cardId);
+
+      // A record from a layer other than the card's current home: it only counts if it is a
+      // NEWER claim that the card lives there (i.e. the card was moved there). Stale copies left
+      // in a layer the card moved out of are ignored; if one is still alive (an old-layer-only
+      // member edited it concurrently with the move), replace it with a content-free tombstone.
+      if (existing && existing.layerId !== layerId) {
+        const rc = val.fieldClocks?.layerId || cardFallbackClock(val);
+        const lc = existing.fieldClocks?.layerId || cardFallbackClock(existing);
+        if (val.deleted || val.layerId !== layerId || compareClock(rc, lc) <= 0) {
+          if (!val.deleted && this.canWriteBack()) {
+            this.queueWriteBack(layerId, key, () => this.makeCardTombstone(cardId, layerId));
+          }
+          document.getElementById("rail-clock").textContent = String(this.lamport);
+          return false;
+        }
+      }
+
       const r = mergeCardCRDT(existing, val);
       if (r.changed || !existing) {
         this.cards.set(cardId, r.merged);
         changed = true;
+      }
+      // The x0x store keeps only the LAST write of a key, so a concurrent write by another peer
+      // (or the Archivist) can replace a value that contained our edits. If our merged card holds
+      // anything the stored value lacks, write the merge back so the store converges.
+      const m = this.cards.get(cardId);
+      if (existing && m && m.layerId === layerId && !(m.deleted && val.deleted) &&
+          this.canWriteBack() && cardFingerprint(m) !== cardFingerprint(val)) {
+        this.queueWriteBack(layerId, key, () => this.cards.get(cardId));
       }
     } else if (key.startsWith("edge:")) {
       const edgeId = String(val.id || key.slice(5));
@@ -2167,6 +2228,9 @@ const app = {
       if (r.changed || !existing) {
         this.edges.set(edgeId, r.merged);
         changed = true;
+      } else if (existing.layerId === layerId && this.canWriteBack() && stableStringify(existing) !== stableStringify(val)) {
+        // Our edge version wins but the store holds an older one: write ours back.
+        this.queueWriteBack(layerId, key, () => this.edges.get(edgeId));
       }
     } else if (key.startsWith("snapshot:")) {
       const sid = val.id || key.slice(9);
@@ -2177,6 +2241,41 @@ const app = {
     }
     document.getElementById("rail-clock").textContent = String(this.lamport);
     return changed;
+  },
+
+  /* ---------- CONVERGENCE WRITE-BACK ---------- */
+  _writeBacks: new Map(), // `${layerId}::${key}` -> { layerId, key, get }
+
+  canWriteBack() {
+    return !this.readOnly && !!this.client && !this.simulateOffline && (this.mode === "live" || this.mode === "mock");
+  },
+
+  queueWriteBack(layerId, key, get) {
+    if (!this.layers.some(l => l.groupId === layerId)) return;
+    this._writeBacks.set(`${layerId}::${key}`, { layerId, key, get });
+  },
+
+  async flushWriteBacks() {
+    if (!this._writeBacks.size || !this.canWriteBack()) return;
+    const items = Array.from(this._writeBacks.values());
+    this._writeBacks.clear();
+    for (const it of items) {
+      const value = it.get();
+      if (value) await this.persistKV(it.layerId, it.key, value);
+    }
+  },
+
+  /* A tombstone for a card in a layer it has left: no content, zero clocks on every field except
+   * `deleted`, so it can only ever hide the card from members of that layer. */
+  makeCardTombstone(cardId, layerId, clk = this.nextClock()) {
+    const zero = [0, 0, ""];
+    const tomb = {
+      id: cardId, layerId, deleted: true, attachments: [],
+      lamport: clk[0], updatedAt: clk[1], updatedBy: this.agentId,
+      fieldClocks: Object.fromEntries(CARD_MERGE_FIELDS.map(f => [f, zero]))
+    };
+    tomb.fieldClocks.deleted = clk;
+    return tomb;
   },
 
   async persistKV(layerId, key, value) {
@@ -2437,13 +2536,7 @@ const app = {
       card.fieldClocks.deleted = liveClk;
       card.lamport = liveClk[0];
       card.updatedAt = liveClk[1];
-      const zero = [0, 0, ""];
-      tomb = {
-        id: card.id, layerId: oldLayer, deleted: true, attachments: [],
-        lamport: clk[0], updatedAt: clk[1], updatedBy: this.agentId,
-        fieldClocks: Object.fromEntries(CARD_MERGE_FIELDS.map(f => [f, zero]))
-      };
-      tomb.fieldClocks.deleted = clk;
+      tomb = this.makeCardTombstone(card.id, oldLayer, clk);
     }
 
     if (persist) {
@@ -2634,7 +2727,7 @@ const app = {
 
   async ensureAttachmentCached(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     if (!att) return null;
     let cached = this._fileBlobCache.get(attId);
     if (cached?.b64) return cached;
@@ -2705,7 +2798,7 @@ const app = {
 
   async sendAttachmentP2P(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     if (!att) return;
     if (this.mode !== "live") return this.toast("Direct x0x file transfer requires Live x0xd mode.", "warn");
 
@@ -2758,7 +2851,7 @@ const app = {
 
   async pinAttachmentDirectWallet(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     const cached = await this.ensureAttachmentCached(cardId, attId);
     if (!att || !cached) return this.toast("File bytes not on this machine — re-drop file on this card or ask peer to Send P2P.", "warn");
     if (!this.bridgeUrl) {
@@ -2766,6 +2859,7 @@ const app = {
     }
     try {
       att.pinStatus = "pending";
+      att.updatedAt = Date.now();
       this.updateCardFields(cardId, { attachments: [...card.attachments] });
       this.toast(`Uploading "${att.name}" to Autonomi via local wallet...`, "ok");
       const res = await fetch(`${this.bridgeUrl}/api/autonomi/upload`, {
@@ -2784,6 +2878,7 @@ const app = {
       this.toast(`Pinned to Autonomi! Data Map: ${shortId(data.dataMap)}`, "ok");
     } catch (err) {
       att.pinStatus = "local";
+      att.updatedAt = Date.now();
       this.updateCardFields(cardId, { attachments: [...card.attachments] });
       this.toast(`Autonomi upload error: ${err.message}`, "err");
     }
@@ -2791,7 +2886,7 @@ const app = {
 
   async requestArchivistPin(cardId, attId, silent = false) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     const layer = this.layers.find(l => l.groupId === card?.layerId);
     if (!att || !layer || !this.client) return;
 
@@ -2850,7 +2945,8 @@ const app = {
 
   /* ---------- SNAPSHOT & AUTONOMI EXPORT ---------- */
   buildSnapshotPayload(note = "") {
-    const visibleCards = Array.from(this.cards.values()).filter(c => !c.deleted);
+    const visibleCards = Array.from(this.cards.values()).filter(c => !c.deleted)
+      .map(c => ({ ...c, attachments: (c.attachments || []).filter(a => !a.removed) }));
     const visibleEdges = Array.from(this.edges.values()).filter(e => !e.deleted);
     return {
       schema: "x0x-spatial-canvas-snapshot/v1",
@@ -3615,7 +3711,7 @@ const app = {
 
       const tagChips = (card.tags || []).map(t => `<span class="tag-chip">#${escHtml(t)}</span>`).join("");
 
-      const attChips = (card.attachments || []).map(a => {
+      const attChips = (card.attachments || []).filter(a => !a.removed).map(a => {
         const cls = a.pinStatus === "pinned" || a.pinStatus === "simulated" ? "pinned" : a.pinStatus === "pending" ? "pending" : "";
         const icon = a.dataMap ? "🌐" : a.pinStatus === "queued-offline" ? "📷" : "📎";
         return `<span class="att-mini ${cls}" title="${escHtml(a.dataMap || a.sha256 || a.name)}">${icon} ${escHtml(String(a.name ?? "").slice(0, 16))}${a.dataMap ? " ✓ANT" : ""}</span>`;
@@ -3878,7 +3974,7 @@ const app = {
             <div style="font-weight:700;font-size:14px;margin-bottom:4px;">${escHtml(ct.icon || "")} ${escHtml(c.title)}</div>
             <div class="card-body" style="padding:0;">${renderMarkdown(c.body)}</div>
             <div style="margin-top:6px;font-size:11px;color:var(--text-3);">
-              ${relCount} edge(s) · ${(c.attachments || []).length} attachment(s) · ${(c.tags || []).map(t => `#${escHtml(t)}`).join(" ")}
+              ${relCount} edge(s) · ${(c.attachments || []).filter(a => !a.removed).length} attachment(s) · ${(c.tags || []).map(t => `#${escHtml(t)}`).join(" ")}
             </div>
           </div>
         </div>`;
@@ -3979,7 +4075,7 @@ const app = {
           </div>
           <input id="ins-file-input" type="file" multiple style="display:none">` : ""}
         <div id="ins-att-list" style="display:flex;flex-direction:column;gap:6px;">
-          ${(card.attachments || []).map(a => {
+          ${(card.attachments || []).filter(a => !a.removed).map(a => {
             const cached = this._fileBlobCache.get(a.id);
             const prevUrl = cached?.previewUrl;
             const matchTx = this.findMatchingTransfer(a);
@@ -4281,7 +4377,7 @@ const app = {
 
   async resolveAttachmentBlob(cardId, attId) {
     const card = this.cards.get(cardId);
-    const att = card?.attachments?.find(a => a.id === attId);
+    const att = card?.attachments?.find(a => a.id === attId && !a.removed);
     if (!att) throw new Error("Attachment not found");
     const cached = this._fileBlobCache.get(attId);
     if (cached?.file) return { blob: cached.file, name: att.name, mime: att.mime || cached.file.type, sha256: att.sha256, exifStripped: att.exifStripped, path: null };
@@ -4319,7 +4415,11 @@ const app = {
     if (this.readOnly) return;
     const card = this.cards.get(cardId);
     if (!card) return;
-    const next = (card.attachments || []).filter(a => a.id !== attId);
+    // Keep a tombstone instead of dropping the entry: peers that still hold the attachment would
+    // otherwise merge it straight back. Removal wins over every other attachment state.
+    const next = (card.attachments || []).map(a => a.id === attId
+      ? { id: a.id, name: a.name, removed: true, updatedAt: Date.now(), removedBy: this.agentId }
+      : a);
     this.updateCardFields(cardId, { attachments: next });
     this.toast("Removed attachment from card.", "ok");
   },

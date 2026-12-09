@@ -402,23 +402,33 @@ async function main() {
         });
       } else if (req.cardId && req.attachmentId) {
         const key = `card:${req.cardId}`;
-        const got = await client.storeGet(grp.storeId, key);
-        const card = JSON.parse(Buffer.from(got.value, "base64").toString("utf8"));
-        card.attachments = card.attachments || [];
-        let att = card.attachments.find(a => a.id === req.attachmentId);
-        if (!att) {
-          att = { id: req.attachmentId, name: req.filename, size: req.size, sha256: uploaded.sha256, mime: req.mime };
-          card.attachments.push(att);
+        const pinnedAt = Date.now();
+        const hasPin = (card) => (card.attachments || []).some(a => a.id === req.attachmentId && a.dataMap === uploaded.dataMap);
+        // The x0x store keeps only the last write of a key. Our read-modify-write only touches this
+        // one attachment (no card fields or clocks), and canvases write back merges that include
+        // it — but a concurrent write could still replace ours before anyone read it. So re-read
+        // after writing and re-apply the pin until it sticks.
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          const got = await client.storeGet(grp.storeId, key);
+          const card = JSON.parse(Buffer.from(got.value, "base64").toString("utf8"));
+          if (attempt > 1 && hasPin(card)) break;
+          card.attachments = Array.isArray(card.attachments) ? card.attachments : [];
+          let att = card.attachments.find(a => a.id === req.attachmentId);
+          if (!att) {
+            att = { id: req.attachmentId, name: req.filename, size: req.size, sha256: uploaded.sha256, mime: req.mime };
+            card.attachments.push(att);
+          }
+          att.dataMap = uploaded.dataMap;
+          att.pinStatus = uploaded.simulated ? "simulated" : "pinned";
+          att.pinnedBy = args.label;
+          att.updatedAt = Math.max(pinnedAt, Number(att.updatedAt) || 0);
+          await client.storePut(grp.storeId, key, card);
+          await client.publish(liveTopic, { kind: "sync_hint", agentId, key }).catch(() => {});
+          await new Promise(r => setTimeout(r, 2500));
+          const check = JSON.parse(Buffer.from((await client.storeGet(grp.storeId, key)).value, "base64").toString("utf8"));
+          if (hasPin(check)) break;
+          console.warn(`[archivist] Pin for ${req.attachmentId} was overwritten by a concurrent write — re-applying (attempt ${attempt})`);
         }
-        att.dataMap = uploaded.dataMap;
-        att.pinStatus = uploaded.simulated ? "simulated" : "pinned";
-        att.pinnedBy = args.label;
-        att.updatedAt = Date.now();
-        card.lamport = (card.lamport || 0) + 1;
-        card.updatedAt = Date.now();
-        card.updatedBy = agentId;
-        await client.storePut(grp.storeId, key, card);
-        await client.publish(liveTopic, { kind: "sync_hint", agentId, key, lamport: card.lamport });
         await client.publish(liveTopic, {
           kind: "pin_result", requestId: req.requestId, status: "pinned",
           cardId: req.cardId, attachmentId: req.attachmentId, filename: req.filename, dataMap: uploaded.dataMap, agentId

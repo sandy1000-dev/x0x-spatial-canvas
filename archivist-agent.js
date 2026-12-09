@@ -308,6 +308,36 @@ async function main() {
     return null;
   }
 
+  // Is this group marked restricted in its own store (the canvas's `meta:layer` marker)?
+  async function isRestrictedGroup(gid) {
+    const grp = trackedGroups.get(gid);
+    if (!grp) return false;
+    try {
+      const got = await client.storeGet(grp.storeId, "meta:layer");
+      if (!got?.value) return false;
+      return JSON.parse(Buffer.from(got.value, "base64").toString("utf8"))?.restricted === true;
+    } catch { return false; }
+  }
+
+  // Autonomi uploads are public and permanent, so a snapshot must not carry restricted layers.
+  // Current canvases leave them out; this refuses snapshots from older or modified ones.
+  async function snapshotPrivacyRefusal(buf) {
+    let snap;
+    try { snap = JSON.parse(buf.toString("utf8")); } catch { return "snapshot is not valid JSON"; }
+    if (!snap || typeof snap !== "object") return "snapshot is not a JSON object";
+    const layers = Array.isArray(snap.layers) ? snap.layers : [];
+    const restricted = layers.filter(l => l?.role === "restricted");
+    if (restricted.length) return `snapshot includes restricted layer(s): ${restricted.map(l => String(l.name || l.groupId)).join(", ")}`;
+    const allowed = new Set(layers.map(l => l?.groupId).filter(Boolean));
+    const cards = Array.isArray(snap.cards) ? snap.cards : [];
+    const stray = cards.filter(c => !allowed.has(c?.layerId));
+    if (stray.length) return `snapshot has ${stray.length} card(s) on layers it does not list`;
+    for (const gid of allowed) {
+      if (await isRestrictedGroup(gid)) return `layer ${String(gid).slice(0, 10)}… is marked restricted in its group store`;
+    }
+    return null;
+  }
+
   async function processPinRequest(req, origin, { resumed = false } = {}) {
     if (!req || req.tag !== "#pin-request" || !req.requestId) return;
     if (!resumed) {
@@ -364,6 +394,19 @@ async function main() {
     }
 
     const liveTopic = `x0x.canvas.${req.groupId}.live`;
+
+    if (req.isSnapshot) {
+      const refusal = await snapshotPrivacyRefusal(fs.readFileSync(localFile));
+      if (refusal) {
+        console.warn(`[archivist] Refused snapshot ${String(req.requestId).slice(0, 40)}: ${refusal}`);
+        if (req.inlineBase64) fs.rmSync(localFile, { force: true });
+        await client.publish(liveTopic, {
+          kind: "pin_result", requestId: req.requestId, status: "error", filename: req.filename,
+          error: `Refused: ${refusal}`, agentId
+        }).catch(() => {});
+        return;
+      }
+    }
 
     await client.publish(liveTopic, {
       kind: "pin_result",

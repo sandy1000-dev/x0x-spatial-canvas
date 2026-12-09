@@ -142,6 +142,8 @@ Gossip topics are open to anyone on the x0x network, so the Archivist only pays 
 
 Files sent by P2P transfer must come from the same member who asked for the pin, and must match the requested SHA-256.
 
+Snapshot pins are also refused if the snapshot lists a 🔒 restricted layer, has cards on a layer it does not list, or includes a layer whose group store marks it restricted. Current canvases already leave those out; this catches older or modified ones.
+
 ---
 
 ## Use-Case Templates & Custom Schema Builder
@@ -169,4 +171,6 @@ Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in th
 - `x0xd` durable API tokens entered in the UI live only in `sessionStorage` and are exchanged for short-lived `/auth/session` tokens before opening WebSockets (`/ws?token=<session_token>`).
 - Keep `x0xd` and `scripts/dev-server.js` bound strictly to `127.0.0.1` loopback.
 - `scripts/dev-server.js` only answers its own origin: requests with a foreign `Host` (DNS rebinding), a foreign `Origin`, or a cross-site `Sec-Fetch-Site` are refused, so other websites cannot spend your `SECRET_KEY` wallet or read received files. It serves only `canvas.html`, `templates/` and `demo-investigation/`. If you deliberately serve `canvas.html` from another origin and point it at the bridge with `?bridge=`, start the server with `--allow-origin http://host:port`.
+- 🔒 Restricted layers stay out of snapshots. Autonomi uploads (direct wallet or Archivist) are public and permanent, so they never include restricted layers, or edges that point into them. Local JSON/HTML downloads leave them out too unless you tick **Include 🔒 restricted layers**. Frozen HTML archives are built from the page as it loaded, never from what happens to be on screen.
+- A layer's restricted role is remembered on your machine and written as a `meta:layer` marker into that group's own store, so every member sees it, including people who joined with the default role. The marker is one-way: use **🔒 Restrict** in the groups dialog to mark an existing layer, and note it cannot be undone.
 - Everything a peer writes (cards, templates, edges, presence) is treated as untrusted: the UI never puts peer data into inline event handlers or CSS, and the file viewer forces safe content types for peer-supplied files.

@@ -766,6 +766,11 @@ aside.inspector.open { display: flex; }
       <div class="panel-box">
         <h4>1. Local Static Exports (Zero-Backend Read-Only Archive)</h4>
         <p class="help-text">Export a portable JSON manifest or a self-contained HTML snapshot with embedded state. Anyone opening the exported HTML without <span class="code-inline">x0xd</span> gets full interactive read-only pan/zoom/Kanban/Timeline rendering.</p>
+        <label class="help-text" style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+          <input type="checkbox" id="snapshot-include-restricted" onchange="app.renderSnapshotScope()">
+          Include 🔒 restricted layers in these downloads (only share the file with their members)
+        </label>
+        <div id="snapshot-scope-local" class="help-text" style="margin-bottom:8px;"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button onclick="app.exportSnapshotJSON()">⬇ Download Snapshot JSON</button>
           <button class="primary" onclick="app.exportFrozenHTML()">⬇ Download Frozen Read-Only HTML</button>
@@ -774,6 +779,8 @@ aside.inspector.open { display: flex; }
 
       <div class="panel-box">
         <h4>2. Pin Snapshot to Autonomi (<span class="code-inline">Data Map</span>)</h4>
+        <p class="help-text">Autonomi uploads are <strong>public and permanent</strong>: anyone with the Data Map can read them, and it is shared with the main layer. 🔒 Restricted layers are never included.</p>
+        <div id="snapshot-scope-public" class="help-text" style="margin-bottom:8px;"></div>
         <div class="field-group">
           <label>Snapshot Title / Release Note</label>
           <input id="snapshot-note-input" type="text" placeholder="e.g. Investigation Milestone v1 — Verified">
@@ -886,6 +893,11 @@ aside.inspector.open { display: flex; }
 <script>
 (() => {
 "use strict";
+
+/* The page exactly as it was parsed, before anything was rendered into it. Frozen HTML archives
+ * are built from this, never from the live DOM: the live DOM holds whatever is on screen at
+ * export time (cards from restricted layers, invite links, member lists, opened files). */
+const PRISTINE_HTML = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
 
 /* ============================================================================
  * 1. BUILT-IN USE-CASE TEMPLATES
@@ -1136,6 +1148,23 @@ function formatBytes(n) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/* Layer roles. "restricted" used to be guessed from the group name on every connect, so a
+ * restricted layer with a plain name came back as a public one. Now the role is remembered
+ * locally, and a shared `meta:layer` marker in the group's own store tells every member. The
+ * marker is one-way: once any member marks a layer restricted it stays restricted for everyone. */
+const LAYER_ROLES_KEY = "x0x_layer_roles";
+const RESTRICTED_NAME_RE = /restrict|private|secret|intel/i;
+function savedLayerRoles() {
+  try { const r = JSON.parse(localStorage.getItem(LAYER_ROLES_KEY) || "{}"); return r && typeof r === "object" ? r : {}; }
+  catch { return {}; }
+}
+function rememberRestrictedLayer(groupId) {
+  try { const r = savedLayerRoles(); r[groupId] = "restricted"; localStorage.setItem(LAYER_ROLES_KEY, JSON.stringify(r)); } catch {}
+}
+function inferLayerRole(groupId, name) {
+  return savedLayerRoles()[groupId] === "restricted" || RESTRICTED_NAME_RE.test(name || "") ? "restricted" : "main";
 }
 
 function shortId(id) {
@@ -1905,8 +1934,7 @@ const app = {
         const gid = g.group_id || g.id;
         try {
           const st = await client.openGroupStore(gid, "spatial-canvas-v1");
-          const isRestricted = /restrict|private|secret|intel/i.test(g.name || "");
-          const role = isRestricted ? "restricted" : "main";
+          const role = inferLayerRole(gid, g.name);
           this.layers.push({
             groupId: gid, name: g.name || shortId(gid), role,
             memberCount: g.member_count || 1,
@@ -1933,6 +1961,7 @@ const app = {
     this.activeWriteLayerId = preferred.groupId;
 
     await this.syncAllLayersFromDaemon();
+    await this.publishRestrictedMarkers();
     this.startLoops();
     this.updateStatusUI();
     this.renderBanners();
@@ -1970,7 +1999,7 @@ const app = {
       await client.ensureMember(g.group_id);
       const st = await client.openGroupStore(g.group_id, "spatial-canvas-v1");
       this.layers.push({
-        groupId: g.group_id, name: g.name, role: /restrict|private/i.test(g.name) ? "restricted" : "main",
+        groupId: g.group_id, name: g.name, role: inferLayerRole(g.group_id, g.name),
         preset: g.preset || "private_secure", storeId: st.id, visible: true, inviteLink: null
       });
     }
@@ -1981,6 +2010,7 @@ const app = {
     this.activeWriteLayerId = this.layers[0].groupId;
 
     await this.syncAllLayersFromDaemon();
+    await this.publishRestrictedMarkers();
     this.startLoops();
     this.updateStatusUI();
     this.renderBanners();
@@ -2177,6 +2207,17 @@ const app = {
     if (key === "meta:board") {
       const r = mergeGenericCRDT(this.boardMeta, val);
       if (r.changed) { this.boardMeta = r.merged; changed = true; }
+    } else if (key === "meta:layer") {
+      // Only ever upgrades to restricted, and only for the group whose store holds the marker.
+      const layer = this.layers.find(l => l.groupId === layerId);
+      if (layer && val.restricted === true) {
+        layer.restrictedMarkerSeen = true;
+        if (layer.role !== "restricted") {
+          layer.role = "restricted";
+          rememberRestrictedLayer(layerId);
+          changed = true;
+        }
+      }
     } else if (key.startsWith("meta:template:")) {
       const tid = val.id;
       if (tid) {
@@ -2354,7 +2395,44 @@ const app = {
     if (this.agentId) sessionStorage.setItem(`x0x_active_layer_${this.agentId}`, gid);
     this.client.subscribeTopic(`x0x.canvas.${gid}.live`);
     this.client.subscribeTopic(`x0x.canvas.${gid}.pin`);
+    if (role === "restricted") await this.markLayerRestricted(gid);
     return layer;
+  },
+
+  /* Mark a layer restricted here and in its group's shared store, so every member's snapshots
+   * leave it out. */
+  async markLayerRestricted(groupId) {
+    const layer = this.layers.find(l => l.groupId === groupId);
+    if (!layer) return;
+    layer.role = "restricted";
+    rememberRestrictedLayer(groupId);
+    if (this.readOnly || !this.client) return;
+    await this.persistKV(groupId, "meta:layer", {
+      restricted: true, markedBy: this.agentId, markedAt: Date.now(), lamport: this.lamport
+    });
+    layer.restrictedMarkerSeen = true;
+  },
+
+  /* Layers someone here explicitly made restricted whose store has no marker yet (e.g. the write
+   * was queued offline): write one so the other members learn it too. A role guessed only from
+   * the group's name stays local; it never marks the layer for everyone. */
+  async publishRestrictedMarkers() {
+    const saved = savedLayerRoles();
+    for (const l of this.layers) {
+      if (l.role === "restricted" && saved[l.groupId] === "restricted" && !l.restrictedMarkerSeen) {
+        try { await this.markLayerRestricted(l.groupId); } catch {}
+      }
+    }
+  },
+
+  async confirmMarkLayerRestricted(groupId) {
+    const layer = this.layers.find(l => l.groupId === groupId);
+    if (!layer || layer.role === "restricted" || this.readOnly) return;
+    if (!confirm(`Mark "${layer.name}" as restricted for every member?\n\nIts cards will be left out of Autonomi snapshots and, unless someone opts in, local downloads. This can't be undone.`)) return;
+    await this.markLayerRestricted(groupId);
+    this.renderGroupsModal();
+    this.renderAll();
+    this.toast(`"${layer.name}" is now a 🔒 restricted layer.`, "ok");
   },
 
   async createGroupLayer() {
@@ -2395,8 +2473,9 @@ const app = {
       }
       const st = await this.client.openGroupStore(gid, "spatial-canvas-v1");
       if (!this.layers.find(l => l.groupId === gid)) {
-        this.layers.unshift({ groupId: gid, name: res.group_name || shortId(gid), role, memberCount, preset: "private_secure", storeId: st.id, visible: true, inviteLink: invite });
+        this.layers.unshift({ groupId: gid, name: res.group_name || shortId(gid), role: role === "restricted" ? "restricted" : inferLayerRole(gid, res.group_name), memberCount, preset: "private_secure", storeId: st.id, visible: true, inviteLink: invite });
       }
+      if (this.layers.find(l => l.groupId === gid)?.role === "restricted") await this.markLayerRestricted(gid);
       this.activeWriteLayerId = gid;
       if (this.agentId) sessionStorage.setItem(`x0x_active_layer_${this.agentId}`, gid);
       this.client.subscribeTopic(`x0x.canvas.${gid}.live`);
@@ -2944,10 +3023,27 @@ const app = {
   },
 
   /* ---------- SNAPSHOT & AUTONOMI EXPORT ---------- */
-  buildSnapshotPayload(note = "") {
-    const visibleCards = Array.from(this.cards.values()).filter(c => !c.deleted)
-      .map(c => ({ ...c, attachments: (c.attachments || []).filter(a => !a.removed) }));
-    const visibleEdges = Array.from(this.edges.values()).filter(e => !e.deleted);
+  /* What a snapshot contains. Restricted layers are left out unless includeRestricted is set,
+   * and only local downloads may set it: Autonomi uploads are public and permanent, and the
+   * Archivist route gossips the whole snapshot on the main layer's topic. */
+  snapshotScope(includeRestricted = false) {
+    const layers = this.layers.filter(l => includeRestricted || l.role !== "restricted");
+    const layerIds = new Set(layers.map(l => l.groupId));
+    const cards = Array.from(this.cards.values()).filter(c => !c.deleted && layerIds.has(c.layerId));
+    const cardIds = new Set(cards.map(c => c.id));
+    // An edge is only kept if both ends are kept: an edge into a restricted card would reveal
+    // that the card exists, and its label could say what it is about.
+    const edges = Array.from(this.edges.values()).filter(e =>
+      !e.deleted && layerIds.has(e.layerId) && cardIds.has(e.from) && cardIds.has(e.to));
+    const excludedLayers = this.layers.filter(l => !layerIds.has(l.groupId));
+    const excludedCards = Array.from(this.cards.values()).filter(c => !c.deleted && !cardIds.has(c.id)).length;
+    return { layers, cards, edges, excludedLayers, excludedCards };
+  },
+
+  buildSnapshotPayload({ includeRestricted = false, note = "" } = {}) {
+    const scope = this.snapshotScope(includeRestricted);
+    const visibleCards = scope.cards.map(c => ({ ...c, attachments: (c.attachments || []).filter(a => !a.removed) }));
+    const visibleEdges = scope.edges;
     return {
       schema: "x0x-spatial-canvas-snapshot/v1",
       exportedAt: new Date().toISOString(),
@@ -2955,7 +3051,7 @@ const app = {
       note: note || document.getElementById("snapshot-note-input")?.value?.trim() || "",
       boardMeta: structuredClone(this.boardMeta),
       templates: structuredClone(this.templates),
-      layers: this.layers.map(l => ({ groupId: l.groupId, name: l.name, role: l.role, preset: l.preset })),
+      layers: scope.layers.map(l => ({ groupId: l.groupId, name: l.name, role: l.role, preset: l.preset })),
       cards: visibleCards,
       edges: visibleEdges,
       snapshots: Array.from(this.snapshots.values())
@@ -2963,7 +3059,7 @@ const app = {
   },
 
   buildFrozenHTMLString(snapPayload) {
-    const docHtml = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
+    const docHtml = PRISTINE_HTML;
     // Escape every less-than, greater-than and ampersand (plus U+2028/U+2029) so peer-supplied
     // text can never close the snapshot script element or trigger HTML-comment double-escape
     // tricks. JSON.parse decodes these backslash-u escapes back to the original characters.
@@ -2989,15 +3085,25 @@ const app = {
     setTimeout(() => URL.revokeObjectURL(a.href), 1500);
   },
 
+  /* Local downloads: restricted layers only if the user ticked the box. */
+  buildLocalSnapshotPayload() {
+    const includeRestricted = !!document.getElementById("snapshot-include-restricted")?.checked;
+    const snap = this.buildSnapshotPayload({ includeRestricted });
+    if (includeRestricted && snap.layers.some(l => l.role === "restricted")) {
+      this.toast("This download includes restricted (🔒) layers. Share it only with their members.", "warn");
+    }
+    return snap;
+  },
+
   exportSnapshotJSON() {
-    const snap = this.buildSnapshotPayload();
+    const snap = this.buildLocalSnapshotPayload();
     const slug = (this.boardMeta.title || "canvas").toLowerCase().replace(/[^a-z0-9]+/g, "-");
     this.downloadBlob(`${slug}-snapshot.json`, JSON.stringify(snap, null, 2), "application/json");
     this.toast("Downloaded frozen JSON snapshot.", "ok");
   },
 
   exportFrozenHTML() {
-    const snap = this.buildSnapshotPayload();
+    const snap = this.buildLocalSnapshotPayload();
     const html = this.buildFrozenHTMLString(snap);
     const slug = (this.boardMeta.title || "canvas").toLowerCase().replace(/[^a-z0-9]+/g, "-");
     this.downloadBlob(`${slug}-archive.html`, html, "text/html");
@@ -3009,6 +3115,10 @@ const app = {
     box.style.display = "block";
     if (!this.bridgeUrl) {
       box.textContent = "Local Autonomi bridge not active.\nRun via CLI after downloading:\n  ant file cost --json <slug>-archive.html";
+      return;
+    }
+    if (!this.snapshotScope(false).layers.length) {
+      box.textContent = "Every layer is 🔒 restricted, so there is nothing that can be published to Autonomi. Use a local download instead.";
       return;
     }
     box.textContent = "Estimating Autonomi upload cost via `ant file cost --json`...";
@@ -3032,6 +3142,10 @@ const app = {
     box.style.display = "block";
     if (!this.bridgeUrl) {
       box.textContent = "Direct Wallet upload requires the local bridge (node scripts/dev-server.js with SECRET_KEY set) OR CLI:\n  ant file upload --public --json <slug>-archive.html";
+      return;
+    }
+    if (!this.snapshotScope(false).layers.length) {
+      box.textContent = "Every layer is 🔒 restricted, so there is nothing that can be published to Autonomi. Use a local download instead.";
       return;
     }
     const snap = this.buildSnapshotPayload();
@@ -3058,7 +3172,7 @@ const app = {
         mode: data.simulated ? "simulated" : "direct-wallet"
       };
       this.snapshots.set(rec.id, rec);
-      const mainLayer = this.layers.find(l => l.role === "main") || this.layers[0];
+      const mainLayer = this.layers.find(l => l.role !== "restricted");
       if (mainLayer) await this.persistKV(mainLayer.groupId, `snapshot:${rec.id}`, rec);
       box.textContent = `Published!\nData Map: ${data.dataMap}\nSHA-256:  ${hash}\nMode:     ${rec.mode}`;
       this.renderSnapshotModal();
@@ -3076,7 +3190,11 @@ const app = {
       box.textContent = "Connect to an active x0x group first.";
       return;
     }
-    const mainLayer = this.layers.find(l => l.role === "main") || this.layers[0];
+    if (!this.snapshotScope(false).layers.length) {
+      box.textContent = "Every layer is 🔒 restricted, so there is nothing that can be published to Autonomi. Use a local download instead.";
+      return;
+    }
+    const mainLayer = this.layers.find(l => l.role !== "restricted");
     const snap = this.buildSnapshotPayload();
     const jsonStr = JSON.stringify(snap);
     const hash = await sha256Hex(new TextEncoder().encode(jsonStr));
@@ -3310,7 +3428,8 @@ const app = {
       setActiveWriteLayer: a => this.setActiveWriteLayer(a),
       setTargetLayerInModal: a => { this.setActiveWriteLayer(a); this.renderGroupsModal(); },
       copyLayerInvite: a => this.copyLayerInvite(a),
-      leaveGroupLayer: a => this.leaveGroupLayer(a)
+      leaveGroupLayer: a => this.leaveGroupLayer(a),
+      markLayerRestricted: a => this.confirmMarkLayerRestricted(a)
     };
     document.addEventListener("click", (e) => {
       const el = e.target.closest?.("[data-act]");
@@ -4296,6 +4415,7 @@ const app = {
         <div style="display:flex;gap:5px;">
           <button class="sm" ${uiAct("setTargetLayerInModal", l.groupId)}>Set Target</button>
           <button class="sm primary" ${uiAct("copyLayerInvite", l.groupId)}>📋 Copy Invite</button>
+          ${l.role !== "restricted" && !this.readOnly ? `<button class="sm" ${uiAct("markLayerRestricted", l.groupId)} title="Leave this layer out of snapshots, for every member">🔒 Restrict</button>` : ""}
           ${this.layers.length > 1 && this.mode === "live" ? `<button class="sm danger" ${uiAct("leaveGroupLayer", l.groupId)}>Leave</button>` : ""}
         </div>
       </div>`;
@@ -4587,7 +4707,25 @@ const app = {
     }
   },
 
+  describeSnapshotScope(scope) {
+    const n = (x, word) => `${x} ${word}${x === 1 ? "" : "s"}`;
+    let txt = `Contains ${n(scope.cards.length, "card")} and ${n(scope.edges.length, "edge")} from ${n(scope.layers.length, "layer")}.`;
+    if (scope.excludedLayers.length) {
+      txt += ` Leaves out ${n(scope.excludedCards, "card")} on 🔒 ${scope.excludedLayers.map(l => l.name).join(", ")}.`;
+    }
+    return txt;
+  },
+
+  renderSnapshotScope() {
+    const include = !!document.getElementById("snapshot-include-restricted")?.checked;
+    const local = document.getElementById("snapshot-scope-local");
+    const pub = document.getElementById("snapshot-scope-public");
+    if (local) local.textContent = this.describeSnapshotScope(this.snapshotScope(include));
+    if (pub) pub.textContent = this.describeSnapshotScope(this.snapshotScope(false));
+  },
+
   renderSnapshotModal() {
+    this.renderSnapshotScope();
     const el = document.getElementById("snapshot-history-list");
     const snaps = Array.from(this.snapshots.values()).sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
     el.innerHTML = snaps.length ? snaps.map(s => `

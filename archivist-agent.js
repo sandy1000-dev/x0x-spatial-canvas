@@ -122,7 +122,8 @@ class X0xClient {
     const res = await fetch(`${this.api}${route}`, {
       method,
       headers,
-      body: body !== null ? JSON.stringify(body) : undefined
+      body: body !== null ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20000) // a frozen daemon must not stall the pin loop forever
     });
     const text = await res.text();
     let data = {};
@@ -596,17 +597,47 @@ async function main() {
   }
 
   // Connect WebSocket for live #pin-request listening
+  // Keep the pin-request socket alive: retry with backoff (1s ... 30s) for as long as it takes,
+  // including when x0xd is down and the session request itself fails, and treat 40s without any
+  // frame (x0xd answers every ping) as a dead connection.
+  let currentWs = null;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let lastFrameAt = 0;
+  function scheduleReconnect(reason) {
+    if (reconnectTimer) return;
+    const delay = Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempts, 5)) * (0.75 + Math.random() * 0.5);
+    reconnectAttempts++;
+    console.warn(`[archivist] WebSocket ${reason} — reconnecting in ${Math.round(delay / 1000)}s (attempt ${reconnectAttempts})`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWS().catch(e => { console.error(`[archivist] WS reconnect failed: ${e.message}`); scheduleReconnect("still unavailable"); });
+    }, delay);
+  }
+
   async function connectWS() {
     const sess = await client.createSession();
     const wsUrl = api.replace(/^http/, "ws") + `/ws?token=${encodeURIComponent(sess.session_token)}`;
     const ws = new WebSocket(wsUrl);
+    currentWs = ws;
+    let ping = null;
+    const openTimer = setTimeout(() => { if (ws.readyState === WebSocket.CONNECTING) ws.close(); }, 10000);
     ws.addEventListener("open", () => {
+      clearTimeout(openTimer);
+      reconnectAttempts = 0;
+      lastFrameAt = Date.now();
+      ping = setInterval(() => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - lastFrameAt > 40000) { console.warn("[archivist] No frames from x0xd for 40s — dropping connection"); ws.close(); return; }
+        ws.send(JSON.stringify({ type: "ping" }));
+      }, 15000);
       const topics = [];
       for (const gid of trackedGroups.keys()) topics.push(`x0x.canvas.${gid}.pin`);
       ws.send(JSON.stringify({ type: "subscribe", topics }));
       console.log(`[archivist] Subscribed via WebSocket to ${topics.length} pin topic(s).`);
     });
     ws.addEventListener("message", async (ev) => {
+      lastFrameAt = Date.now();
       try {
         const frame = JSON.parse(String(ev.data));
         const rawPayload = frame.payload || frame.data?.payload;
@@ -632,16 +663,15 @@ async function main() {
       }
     });
     ws.addEventListener("close", () => {
-      console.warn("[archivist] WebSocket closed — reconnecting in 3s...");
-      setTimeout(() => connectWS().catch(e => console.error("[archivist] WS reconnect error:", e.message)), 3000);
+      clearTimeout(openTimer);
+      if (ping) clearInterval(ping);
+      if (currentWs !== ws) return;
+      currentWs = null;
+      scheduleReconnect("closed");
     });
-    const ping = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ping" }));
-      else clearInterval(ping);
-    }, 18000);
   }
 
-  await connectWS();
+  await connectWS().catch(e => scheduleReconnect(`failed to open (${e.message})`));
 
   // Presence heartbeat + incoming file transfer watcher
   setInterval(async () => {

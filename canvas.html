@@ -1536,16 +1536,26 @@ class X0xLiveClient {
     this.onGossip = null;
     this.onWsStatus = null;
     this.pingTimer = null;
+    // Reconnection: the client keeps retrying (with backoff) until it is disposed or paused.
+    // `disposed` is final: a client replaced by a new connection must never come back.
+    this.disposed = false;
+    this.paused = false;
+    this.reconnectTimer = null;
+    this.reconnectAttempts = 0;
+    this.lastFrameAt = 0;
   }
 
-  async req(method, path, body = null, { auth = true } = {}) {
+  async req(method, path, body = null, { auth = true, timeoutMs = 20000 } = {}) {
     const headers = {};
     if (auth && this.token) headers["Authorization"] = `Bearer ${this.token}`;
     if (body !== null) headers["Content-Type"] = "application/json";
+    // A hung daemon (frozen, or sleeping laptop on the other end of a tunnel) must not leave
+    // requests, sync loops and reconnects waiting forever.
     const res = await fetch(`${this.apiUrl}${path}`, {
       method,
       headers,
-      body: body !== null ? JSON.stringify(body) : undefined
+      body: body !== null ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs)
     });
     const text = await res.text();
     let data = null;
@@ -1615,26 +1625,39 @@ class X0xLiveClient {
   }
 
   async connectWS() {
+    if (this.disposed) throw new Error("client disposed");
     this.closeWS();
-    const sess = await this.req("POST", "/auth/session", {});
+    const sess = await this.req("POST", "/auth/session", {}, { timeoutMs: 10000 });
+    if (this.disposed) throw new Error("client disposed");
     this.sessionToken = sess.session_token;
     const wsUrl = this.apiUrl.replace(/^http/, "ws") + `/ws?token=${encodeURIComponent(this.sessionToken)}`;
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
       let opened = false;
+      const openTimer = setTimeout(() => { if (!opened) { try { ws.close(); } catch {} } }, 10000);
       ws.onopen = () => {
+        clearTimeout(openTimer);
+        if (this.ws !== ws) { try { ws.close(); } catch {} return; }
         opened = true;
+        this.reconnectAttempts = 0;
+        this.lastFrameAt = Date.now();
         if (this.subscribedTopics.size > 0) {
           ws.send(JSON.stringify({ type: "subscribe", topics: Array.from(this.subscribedTopics) }));
         }
+        // x0xd answers every ping with a pong, so silence means the connection is dead even if the
+        // socket still looks open (sleep/wake, network change): close it and let reconnect run.
         this.pingTimer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ping" }));
-        }, 18000);
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - this.lastFrameAt > X0xLiveClient.DEAD_AFTER_MS) { try { ws.close(); } catch {} return; }
+          ws.send(JSON.stringify({ type: "ping" }));
+        }, X0xLiveClient.PING_MS);
         if (this.onWsStatus) this.onWsStatus("open");
         resolve();
       };
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return; // a socket we have already replaced
+        this.lastFrameAt = Date.now();
         try {
           const frame = JSON.parse(ev.data);
           if (frame.type === "message" || frame.topic) {
@@ -1654,10 +1677,60 @@ class X0xLiveClient {
         if (!opened) reject(new Error("WebSocket connection failed"));
       };
       ws.onclose = () => {
+        if (!opened) reject(new Error("WebSocket connection failed"));
+        // Only the current socket reports status and reconnects. A socket we replaced or closed on
+        // purpose (closeWS sets this.ws = null first) stays closed.
+        if (this.ws !== ws) return;
+        this.ws = null;
         if (this.pingTimer) clearInterval(this.pingTimer);
+        this.pingTimer = null;
         if (this.onWsStatus) this.onWsStatus("closed");
+        this.scheduleReconnect();
       };
     });
+  }
+
+  /* Retry with exponential backoff (1s, 2s, 4s ... capped at 30s, with jitter) for as long as the
+   * client is live. Covers the daemon being down (the session request fails, so no socket and no
+   * close event exist to retry from), and a socket closing again right after it opened. */
+  scheduleReconnect() {
+    if (this.disposed || this.paused || this.reconnectTimer) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    const base = Math.min(30000, 1000 * 2 ** Math.min(this.reconnectAttempts, 5));
+    const delay = base * (0.75 + Math.random() * 0.5);
+    this.reconnectAttempts++;
+    if (this.onWsStatus) this.onWsStatus("reconnecting", { attempt: this.reconnectAttempts, delayMs: Math.round(delay) });
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.disposed || this.paused) return;
+      try { await this.connectWS(); }
+      catch { this.scheduleReconnect(); }
+    }, delay);
+  }
+
+  /* Stop reconnecting (simulated offline). resume() reconnects straight away if needed. */
+  pause() {
+    this.paused = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  resume() {
+    this.paused = false;
+    this.reconnectAttempts = 0;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.connectWS().catch(() => this.scheduleReconnect());
+    }
+  }
+
+  /* This client is finished (replaced by another connection or mode): close and never reconnect. */
+  dispose() {
+    this.disposed = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.onGossip = null;
+    this.onWsStatus = null;
+    this.closeWS();
   }
 
   subscribeTopic(topic) {
@@ -1671,11 +1744,14 @@ class X0xLiveClient {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = null;
     if (this.ws) {
-      try { this.ws.close(); } catch {}
-      this.ws = null;
+      const ws = this.ws;
+      this.ws = null; // first, so its close event is recognised as deliberate
+      try { ws.close(); } catch {}
     }
   }
 }
+X0xLiveClient.PING_MS = 15000;
+X0xLiveClient.DEAD_AFTER_MS = 40000;
 
 /* Mock-Daemon P2P Client (BroadcastChannel + localStorage for zero-daemon testing) */
 class MockDaemonClient {
@@ -1790,6 +1866,7 @@ class MockDaemonClient {
   async connectWS() {}
   subscribeTopic() {}
   closeWS() { if (this.bc) this.bc.close(); }
+  dispose() { this.onGossip = null; this.onStoreUpdate = null; this.closeWS(); }
 }
 
 /* ============================================================================
@@ -1954,15 +2031,16 @@ const app = {
 
   /* ---------- LIVE x0xd CONNECTION ---------- */
   async connectLive(apiUrl, token, preferredGroupId = null) {
-    if (this.client) this.client.closeWS();
-    this.stopLoops();
-    this.resetPeerState();
-
+    // Check the new daemon first: if it is unreachable, the current session must keep running.
     const client = new X0xLiveClient(apiUrl, token);
     const health = await client.health();
     if (!token) throw new Error("x0xd reachable, but API bearer token is required");
     const ag = await client.agent();
 
+    this.client?.dispose();
+    this.stopLoops();
+    this.resetPeerState();
+    this.wsState = null;
     this.client = client;
     this.mode = "live";
     this.readOnly = false;
@@ -1979,12 +2057,12 @@ const app = {
     }, null, 2);
 
     client.onGossip = (topic, payload, sender) => { this.receiveGossip(topic, payload, sender).catch(() => {}); };
-    client.onWsStatus = (st) => {
-      if (st === "closed" && this.mode === "live" && !this.simulateOffline) {
-        setTimeout(() => { if (this.mode === "live" && !this.simulateOffline) client.connectWS().catch(() => {}); }, 2500);
-      }
-    };
-    await client.connectWS();
+    client.onWsStatus = (st, info) => this.onLiveWsStatus(client, st, info);
+    try {
+      await client.connectWS();
+    } catch {
+      client.scheduleReconnect(); // REST works but the socket didn't open: keep trying in the background
+    }
 
     // Load existing groups or create initial default group
     const grpRes = await client.listGroups();
@@ -2034,7 +2112,8 @@ const app = {
 
   /* ---------- MOCK-DAEMON P2P MODE ---------- */
   async startMockMode() {
-    if (this.client) this.client.closeWS();
+    this.client?.dispose();
+    this.wsState = null;
     this.stopLoops();
     this.resetPeerState();
     const client = new MockDaemonClient(this.displayName);
@@ -2100,6 +2179,22 @@ const app = {
     }, 4000);
     for (const l of this.layers) this.refreshLayerMembers(l.groupId, true).catch(() => {});
     this.broadcastPresence();
+  },
+
+  /* Live WebSocket status from the CURRENT client only; a replaced client is ignored. */
+  onLiveWsStatus(client, st, info) {
+    if (this.client !== client) return;
+    const wasDown = this.wsState === "closed" || this.wsState === "reconnecting";
+    this.wsState = st;
+    this.wsRetryInfo = info || null;
+    if (st === "open" && wasDown) {
+      // Messages sent while we were away are gone; the store is not. Catch up now rather than
+      // waiting for the next poll, and tell peers we are back.
+      this.syncAllLayersFromDaemon().catch(() => {});
+      this.broadcastPresence();
+      this.toast("Live connection to x0xd restored.", "ok");
+    }
+    this.updateStatusUI();
   },
 
   resetPeerState() {
@@ -2493,6 +2588,9 @@ const app = {
     if (this.readOnly) { this.toast("Read-Only Archive Mode cannot toggle online sync.", "warn"); return; }
     this.simulateOffline = !this.simulateOffline;
     if (this.mode === "mock" && this.client) this.client.paused = this.simulateOffline;
+    if (this.mode === "live" && this.client) {
+      if (this.simulateOffline) this.client.pause(); else this.client.resume();
+    }
     if (this.simulateOffline) {
       this.toast("Simulated Offline Mode ON — edits queue locally until reconnect.", "warn");
       this.updateStatusUI();
@@ -4548,6 +4646,12 @@ const app = {
       txt.textContent = `OFFLINE QUEUE (${this.dirtyQueue.size})`;
       offBtn.textContent = "🔌 Reconnect";
       offBtn.classList.add("danger");
+    } else if (this.mode === "live" && (this.wsState === "closed" || this.wsState === "reconnecting")) {
+      const secs = this.wsRetryInfo?.delayMs ? ` · retry in ${Math.max(1, Math.round(this.wsRetryInfo.delayMs / 1000))}s` : "";
+      txt.textContent = `RECONNECTING to x0xd${secs}`;
+      pill.className = "status-pill offline";
+      offBtn.textContent = "📡 Online";
+      offBtn.classList.remove("danger");
     } else if (this.mode === "live") {
       txt.textContent = `LIVE x0xd · ${this.remotePeers.size + 1} online`;
       offBtn.textContent = "📡 Online";
@@ -4634,7 +4738,9 @@ const app = {
       this.closeModal("connect-modal");
       await this.startMockMode();
     } else if (this.modalModeChoice === "archive") {
-      if (this.client) this.client.closeWS();
+      this.client?.dispose();
+      this.client = null;
+      this.wsState = null;
       this.stopLoops();
       this.mode = "archive";
       this.readOnly = true;

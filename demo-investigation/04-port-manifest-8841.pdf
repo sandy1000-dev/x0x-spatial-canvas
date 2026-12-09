@@ -1,0 +1,54 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 1170 >>
+stream
+BT
+/F1 10 Tf
+45 745 Td
+15 TL
+(PORT AUTHORITY OF LIMASSOL -- MANIFEST #8841 \(FICTIONAL TEST DOCUMENT\)) Tj
+T* (======================================================================) Tj
+T* (Document Ref:       PA-LIM-2026-8841-REV2) Tj
+T* (Date / Time UTC:    2026-11-19 01:20:00Z) Tj
+T* (Vessel:             M/V KESTREL \(IMO 9841203, MMSI 511100994\)) Tj
+T* (Operating Entity:   Northstar Maritime Holdings Ltd \(HE-491820\)) Tj
+T* (Presenting Agent:   E. Vancova \(alias of Elena K. Vance\)) Tj
+T* (Berth Assignment:   South Quay, Berth 14 \(Expedite Ref: TX-9005\)) Tj
+T* () Tj
+T* (CARGO & TONNAGE DISCREPANCY SUMMARY:) Tj
+T* (  Declared Inbound Draft:   6.1 m  \(empty ballast return\)) Tj
+T* (  Observed Quay Draft:      8.5 m  \(+2.4 m delta => ~11,800 MT\)) Tj
+T* (  Revised Manifest Entry:   12 sealed containers \('Marine Ballast'\)) Tj
+T* (  Prior 14h AIS Status:     Transponder offline \(2026-11-18 02:15Z-16:22Z\)) Tj
+T* (  Linked Escrow Transfer:   TX-9003 \($265,000 -> Caspian Chartering Desk\)) Tj
+T* () Tj
+T* (ANALYST ACTION: Pin verified hash to Autonomi Data Map and link to) Tj
+T* (M/V Kestrel, Northstar Maritime, and SAR Pass 04:42Z cards.) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000001463 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1531
+%%EOF

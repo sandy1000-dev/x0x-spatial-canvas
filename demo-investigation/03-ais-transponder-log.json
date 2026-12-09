@@ -1,0 +1,28 @@
+{
+  "dataset": "AIS-EastMed-Synthetic-Test-Log",
+  "disclaimer": "Fictional coordinates and vessels for x0x Spatial Canvas testing",
+  "vessel": {
+    "name": "M/V KESTREL",
+    "imo": "9841203",
+    "mmsi": "511100994",
+    "owner_entity": "Northstar Maritime Holdings Ltd"
+  },
+  "anomaly_summary": {
+    "type": "AIS_DARK_WINDOW_AND_STS_RENDEZVOUS",
+    "dark_start_utc": "2026-11-18T02:15:00Z",
+    "dark_end_utc": "2026-11-18T16:22:00Z",
+    "duration_hours": 14.12,
+    "suspected_partner_vessel": {
+      "name": "M/T HALCYON",
+      "imo": "9630118",
+      "flag": "Gabon"
+    },
+    "draft_change_meters": "+2.4m (consistent with ~11,800 MT cargo transfer)"
+  },
+  "track_points": [
+    { "ts": "2026-11-17T22:00:00Z", "lat": 34.621, "lon": 33.042, "sog_kts": 11.4, "draft_m": 6.1, "note": "Departed Limassol anchorage" },
+    { "ts": "2026-11-18T02:15:00Z", "lat": 34.188, "lon": 34.410, "sog_kts": 4.2, "draft_m": 6.1, "note": "LAST AIS PING BEFORE DARK WINDOW" },
+    { "ts": "2026-11-18T04:42:00Z", "lat": 34.112, "lon": 34.508, "sog_kts": 0.3, "draft_m": null, "note": "SAR SATELLITE DETECTION: paired hull 184m + 142m alongside" },
+    { "ts": "2026-11-18T16:22:00Z", "lat": 34.490, "lon": 33.615, "sog_kts": 10.8, "draft_m": 8.5, "note": "AIS RESUMED — draft increased by +2.4m" }
+  ]
+}

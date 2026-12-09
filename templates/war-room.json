@@ -1,0 +1,59 @@
+{
+  "id": "war-room",
+  "name": "Multi-Agent / Research War-Room",
+  "description": "Coordinate human operators and autonomous x0x AI agents over shared goals, claimable task cards, datasets, and locked decisions.",
+  "icon": "🤖",
+  "exifWarning": false,
+  "offlinePhotoQueue": false,
+  "syncTaskList": true,
+  "cardTypes": [
+    {
+      "id": "goal",
+      "label": "Goal",
+      "color": "#8b5cf6",
+      "icon": "🎯",
+      "defaultFields": { "priority": "P1", "owner": "", "metric": "" }
+    },
+    {
+      "id": "agent_task",
+      "label": "Agent Task",
+      "color": "#38bdf8",
+      "icon": "⚡",
+      "defaultFields": { "claimedBy": "", "modelOrTool": "", "outputRef": "" }
+    },
+    {
+      "id": "dataset",
+      "label": "Dataset / Artifact",
+      "color": "#10b981",
+      "icon": "📦",
+      "defaultFields": { "format": "", "sha256": "", "dataMap": "" }
+    },
+    {
+      "id": "decision",
+      "label": "Decision",
+      "color": "#f59e0b",
+      "icon": "⚖️",
+      "defaultFields": { "rationale": "", "lockedBy": "" }
+    }
+  ],
+  "edgeLabels": [
+    "Blocks",
+    "Produces",
+    "Depends On",
+    "Verified By",
+    "Informs",
+    "Assigned To"
+  ],
+  "statuses": [
+    { "id": "backlog", "label": "Backlog", "color": "#64748b" },
+    { "id": "agent_running", "label": "Agent Running", "color": "#38bdf8" },
+    { "id": "needs_review", "label": "Needs Review", "color": "#f59e0b" },
+    { "id": "locked", "label": "Locked", "color": "#10b981" }
+  ],
+  "customFieldSchema": [
+    { "key": "priority", "label": "Priority", "type": "select", "options": ["P0", "P1", "P2", "P3"] },
+    { "key": "claimedBy", "label": "Claimed By (Agent ID)", "type": "text" },
+    { "key": "modelOrTool", "label": "Runtime / Tool", "type": "text" },
+    { "key": "outputRef", "label": "Artifact / Commit Ref", "type": "text" }
+  ]
+}

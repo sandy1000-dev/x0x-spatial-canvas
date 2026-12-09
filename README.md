@@ -1,0 +1,161 @@
+# x0x Spatial Canvas & War-Room
+
+A local-first, multiplayer spatial canvas, Kanban board, and timeline workspace powered by **[x0x](https://github.com/saorsa-labs/x0x)** (post-quantum P2P networking over QUIC with NAT traversal, TreeKEM-encrypted group CRDT stores, gossip pub/sub, and SHA-256 verified direct file transfers) and **[Autonomi](https://autonomi.com)** (permanent, content-addressed `Data Map` archiving).
+
+No build step or frontend bundler is required — [canvas.html](canvas.html) is a single self-contained HTML file.
+
+---
+
+## Architecture & Repository Layout
+
+| Component | Path | Purpose |
+|---|---|---|
+| **Single-File Spatial Canvas** | `canvas.html` | Self-contained HTML5/CSS/JS workspace supporting **Live `x0xd` Mode**, **Mock-Daemon Multi-Tab P2P Mode**, **Offline Conflict/Merge Simulation**, and **Read-Only Archive Mode**. |
+| **Delegated Archivist Node** | `archivist-agent.js` | Zero-dependency Node.js background worker that joins your x0x group, listens for `#pin-request` gossip & P2P transfers, uploads payloads via `ant file upload --public`, and writes `ant://<datamap>` pointers back onto the shared CRDT card/board. |
+| **Local Dev & Autonomi Bridge** | `scripts/dev-server.js` | Loopback (`127.0.0.1`) static server for `x0xd` CORS compatibility, plus optional one-click `ant file cost`/`upload` Direct Wallet endpoints, `/api/stage-file` for `x0xd /files/send`, and `/api/transfer-file` for viewing accepted P2P files in-browser. |
+| **Two-Peer Local Testbed** | `scripts/test-two-peers.sh` | Spins up two isolated local `x0xd` instances (`alice` & `bob`) + local server for side-by-side browser testing without touching `~/.x0x/`. |
+| **Automated E2E Suite** | `scripts/verify-e2e.mjs` | Runs a 6-part integration test against two real `x0xd` daemons + `archivist-agent.js`. |
+| **Use-Case Templates** | `templates/*.json` | Standalone JSON schemas for *Investigative & OSINT*, *Field Inspection & Site Audit*, and *Multi-Agent / Research War-Room* (also embedded inside `canvas.html`). |
+| **Dummy OSINT Investigation Pack** | `demo-investigation/` | Fictional *"Operation Northstar"* maritime investigation pack (registry extract, wire ledger CSV, AIS log JSON, Manifest PDF, restricted witness notes, EXIF/GPS-tagged JPEG, PNG with `tEXt` metadata, and clean scan) ready to drag-and-drop onto cards. |
+
+---
+
+## Key Features
+
+- **Infinite Spatial Canvas + Synchronized Kanban & Timeline Views:** Pan/zoom 2D canvas with draggable, resizable Markdown cards, directed/undirected labeled edges, and live toggleable Kanban and Timeline views backed by the exact same CRDT state.
+- **Deterministic Field-Level CRDT Sync (`x0x` TreeKEM Group Stores):** Each canvas layer maps to an x0x group (`POST /groups`) and opens a deterministic group-scoped store (`POST /groups/:id/stores` with `{"name": "spatial-canvas-v1"}`). Cards (`card:<id>`), edges (`edge:<id>`), templates (`meta:template:<id>`), board metadata (`meta:board`), and snapshots (`snapshot:<id>`) merge deterministically per field using Lamport timestamps `(lamport, updatedAt, agentId)` — so simultaneous offline edits to different fields on the same card converge with zero data loss.
+- **Ephemeral Multiplayer Presence & Cursors (`x0x` Gossip Pub/Sub):** Live cursor positions, card selection rings, peer avatars, and sync hints stream over `x0x.canvas.<groupId>.live` via WebSocket (`/ws?token=<session_token>`) and are never persisted to CRDTs.
+- **Layered Trust & Compartmentalization:** Subscribe to a `Main / Public` group layer alongside one or more `🔒 Restricted / Private` overlay groups on the same canvas, with `👥N` shared vs `👤1` solo member badges and one-click card layer reassignment.
+- **Heavy File Attachments, Client-Side EXIF Stripping & In-App Viewer:**
+  - Drag-and-drop files onto any card (persisted in local IndexedDB `x0x_canvas_blobs_v1` so previews and send/pin actions survive page refreshes).
+  - Built-in **client-side JPEG EXIF/GPS/XMP & PNG `tEXt` scanner** with one-click canvas **🛡 Strip EXIF & Attach Clean Image** before sharing or pinning.
+  - **Direct P2P Transfer (`x0xd /files/send`):** One-click **📤 Send P2P** triggers an immediate **📥 Incoming P2P File** top banner and per-card **Accept** button on peers; once accepted, click **👁 View** (built-in lightbox for images, PDFs, Markdown, JSON, CSV, TXT) or **⬇ Save**.
+  - **Autonomi Permanent Archiving:** Pin individual files or full frozen board snapshots via **🌐 Pin Wallet** (Direct Wallet) or **🤖 #pin-request** (Delegated Archivist).
+- **Read-Only Archive Export:** Export a self-contained `*-archive.html` with embedded snapshot JSON that opens anywhere (even offline via `file://` with no `x0xd`) in interactive Read-Only Archive Mode.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **x0x daemon & CLI** (`x0xd` and `x0x` `>= 0.62.x`) — [saorsa-labs/x0x](https://github.com/saorsa-labs/x0x)
+- **Node.js 20+** (for `archivist-agent.js` and `scripts/dev-server.js`; zero `npm install` required)
+- **Autonomi CLI** (`ant >= 0.5.0`, optional — required only for live on-chain Autonomi uploads)
+
+### Option 1: Side-by-Side Local Two-Peer Testbed
+
+Launch two isolated local `x0xd` daemons (`Alice` on `:19711` and `Bob` on `:19712`) without modifying your real `~/.x0x/`:
+
+```bash
+# Clean start (manually test creating a group & pasting invite between windows)
+./scripts/test-two-peers.sh
+
+# Or pre-join Alice & Bob into one shared encrypted group AND start the Archivist node:
+./scripts/test-two-peers.sh --prejoin --with-archivist
+```
+
+Open the two printed URLs side-by-side (`http://127.0.0.1:8787/canvas.html?api=...`) and drag files from `demo-investigation/` onto cards to test EXIF stripping, P2P file transfers, layered groups, offline conflict merging, and frozen HTML exports. See [demo-investigation/README-SCENARIO.md](demo-investigation/README-SCENARIO.md) for a guided 5-minute scenario.
+
+---
+
+## Cross-Machine Setup (Two Machines in Different Locations)
+
+`x0xd` connects peers across different networks and NATs automatically over post-quantum QUIC using the global x0x bootstrap network — **no port forwarding, VPN, or central server required**.
+
+### On Machine 1 (Host / Initiator)
+
+1. Start the default `x0xd` daemon (joins the live `x0x.prod` gossip network):
+   ```bash
+   x0x start
+   x0x health      # verify ok: true and peers > 0
+   ```
+2. Print your local daemon API token:
+   ```bash
+   # macOS
+   cat "$HOME/Library/Application Support/x0x/api-token"
+   # Linux
+   cat ~/.local/share/x0x/api-token
+   ```
+3. Serve `canvas.html` locally on loopback:
+   ```bash
+   node scripts/dev-server.js --port 8787
+   ```
+   *(Add `--simulate-autonomi` for dry-run Data Maps, or export `SECRET_KEY="0x..."` for live Autonomi uploads.)*
+4. Open `http://127.0.0.1:8787/canvas.html` → click the top-right status pill → enter `http://127.0.0.1:12700`, your display name, and your `api-token` → **Connect**.
+5. Open **🔐 Groups & Layers** → create a `private_secure` group → click **📋 Copy Invite** (`x0x://invite/...`). Send that signed invite token to Machine 2 (it contains no API token or private keys).
+
+### On Machine 2 (Remote Location)
+
+1. Clone this repository and start Machine 2's own local `x0xd` daemon:
+   ```bash
+   x0x start
+   x0x health      # wait until peers > 0
+   ```
+2. Read Machine 2's own `api-token`:
+   ```bash
+   # macOS
+   cat "$HOME/Library/Application Support/x0x/api-token"
+   # Linux
+   cat ~/.local/share/x0x/api-token
+   ```
+3. Serve `canvas.html` locally on Machine 2:
+   ```bash
+   node scripts/dev-server.js --port 8787
+   ```
+4. Open `http://127.0.0.1:8787/canvas.html` → connect using Machine 2's `api-token` → open **🔐 Groups & Layers** → paste the `x0x://invite/...` link from Machine 1 → click **🔗 Join Group & Sync CRDT**.
+5. Both machines now share the TreeKEM-encrypted `👥2` group layer: cards, edges, live cursors, offline reconnect merges, and SHA-256 verified P2P file transfers sync directly between locations!
+
+### Cross-Machine Connectivity Checks
+
+If Machine 2 doesn't sync within a few seconds after joining:
+```bash
+x0x health                       # check peers & send_ready_peers > 0
+x0x peers                        # verify connected gossip peers
+x0x group list                   # confirm both machines show the same group_id
+x0x diagnostics connectivity     # inspect NAT traversal / QUIC reachability
+```
+
+---
+
+## Running the Delegated Archivist Node
+
+Run `archivist-agent.js` on any machine in the group that holds an Autonomi wallet so collaborators without wallets can click **🤖 #pin-request**:
+
+```bash
+# Dry-run mode (generates simulated ant://<sha256> Data Maps without spending ANT)
+node archivist-agent.js --group <group_id> --dry-run
+
+# Live Autonomi wallet mode (never hardcode SECRET_KEY in files)
+export SECRET_KEY="0x..."
+node archivist-agent.js --invite "x0x://invite/..." --label "Team-Archivist"
+```
+
+Pass `--evm-network arbitrum-sepolia` (or set `ANT_EVM_NETWORK`) to target a testnet instead of `arbitrum-one`.
+
+---
+
+## Use-Case Templates & Custom Schema Builder
+
+Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in the group CRDT):
+
+1. **🔍 Investigative & OSINT Board** (`templates/osint.json`) — *Entity*, *Evidence Document*, *Event/Timestamp*, *Hypothesis*; link labels (*Financial Link*, *Alias*, *Witnessed*); client-side EXIF/GPS inspection & canvas EXIF stripping.
+2. **🏗️ Field Inspection & Site Audit** (`templates/field-audit.json`) — *Location/Zone*, *Defect/Issue*, *Checklist Item*, *Sign-Off*; statuses (*Open*, *In Review*, *Verified*); IndexedDB offline photo queue & flush.
+3. **🤖 Multi-Agent / Research War-Room** (`templates/war-room.json`) — *Goal*, *Agent Task*, *Dataset/Artifact*, *Decision*; columns (*Backlog*, *Agent Running*, *Needs Review*, *Locked*) with one-click Claim/Lock and `x0x /task-lists` CRDT sync.
+4. **⚙ Custom Template Builder:** Click **⚙ Schema** to customize card types, colors, statuses, edge labels, and custom fields visually or via raw JSON, and export/import `.json` templates.
+
+---
+
+## Automated Verification & Zero-Daemon Mock Mode
+
+- Run the automated 6-part E2E suite against two real `x0xd` daemons + `archivist-agent.js`:
+  ```bash
+  node scripts/verify-e2e.mjs
+  ```
+- Open `canvas.html?mode=mock` in two browser tabs to test live multiplayer cursors, CRDT sync, and offline conflict merging without running `x0xd`.
+
+## Security Notes
+
+- No credentials, bearer tokens, or EVM private keys are hardcoded anywhere in this repository.
+- `x0xd` durable API tokens entered in the UI live only in `sessionStorage` and are exchanged for short-lived `/auth/session` tokens before opening WebSockets (`/ws?token=<session_token>`).
+- Keep `x0xd` and `scripts/dev-server.js` bound strictly to `127.0.0.1` loopback.

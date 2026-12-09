@@ -1,0 +1,58 @@
+{
+  "id": "field-audit",
+  "name": "Field Inspection & Site Audit",
+  "description": "Zone-mapped site inspections, defect tracking, checklists, sign-offs, and offline photo-queue staging.",
+  "icon": "🏗️",
+  "exifWarning": false,
+  "offlinePhotoQueue": true,
+  "syncTaskList": false,
+  "cardTypes": [
+    {
+      "id": "location",
+      "label": "Location / Zone",
+      "color": "#06b6d4",
+      "icon": "📍",
+      "defaultFields": { "zoneCode": "", "inspector": "", "gps": "" }
+    },
+    {
+      "id": "defect",
+      "label": "Defect / Issue",
+      "color": "#ef4444",
+      "icon": "⚠️",
+      "defaultFields": { "severity": "Medium", "remediation": "", "dueDate": "" }
+    },
+    {
+      "id": "checklist",
+      "label": "Checklist Item",
+      "color": "#3b82f6",
+      "icon": "☑️",
+      "defaultFields": { "standard": "", "passed": "Pending" }
+    },
+    {
+      "id": "signoff",
+      "label": "Sign-Off",
+      "color": "#10b981",
+      "icon": "✅",
+      "defaultFields": { "inspector": "", "signedAt": "", "compliance": "Pass" }
+    }
+  ],
+  "edgeLabels": [
+    "Located In",
+    "Blocks Sign-Off",
+    "Requires Fix",
+    "Verified By",
+    "Adjacent To",
+    "Supplies"
+  ],
+  "statuses": [
+    { "id": "open", "label": "Open", "color": "#ef4444" },
+    { "id": "in_review", "label": "In Review", "color": "#f59e0b" },
+    { "id": "verified", "label": "Verified", "color": "#10b981" }
+  ],
+  "customFieldSchema": [
+    { "key": "zoneCode", "label": "Zone / Asset Code", "type": "text" },
+    { "key": "severity", "label": "Severity", "type": "select", "options": ["Low", "Medium", "High", "Critical"] },
+    { "key": "inspector", "label": "Inspector", "type": "text" },
+    { "key": "gps", "label": "Coordinates / Floor", "type": "text" }
+  ]
+}

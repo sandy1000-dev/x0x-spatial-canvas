@@ -1,0 +1,27 @@
+======================================================================
+CYPRUS DEPARTMENT OF REGISTRAR OF COMPANIES (FICTIONAL TEST EXTRACT)
+======================================================================
+Extract Date:        2026-11-24 09:12 UTC
+Registration No.:    HE-491820 (FICTIONAL)
+Entity Name:         NORTHSTAR MARITIME HOLDINGS LTD
+Previous Name(s):    VECTRA MARINE SERVICES LTD (renamed 2024-06-14)
+Status:              Active
+Registered Office:   Suite 402, 18 Makarios Ave, 3022 Limassol, Cyprus
+
+DIRECTORS & OFFICERS:
+  - Nikos Petrou (Nominee Director — appears on 34 other shell filings)
+  - Elena K. Vance (Authorized Signatory, added 2025-02-01)
+    * Known Alias in port customs filings: "E. Vancova"
+
+SHAREHOLDERS:
+  - 99%  BOREAL LOGISTICS FZE (Ras Al Khaimah Free Zone, License #RAK-77410)
+  -  1%  Aegean Corporate Nominees Ltd
+
+REGISTERED ASSETS / VESSELS (IMO REGISTRY CROSS-REFERENCE):
+  - M/V KESTREL   (IMO 9841203, Flag: Palau, Bulk/Tanker Dual-Hull)
+  - M/V ALBATROSS (IMO 9715442, Flag: Cameroon, General Cargo)
+
+NOTES FOR ANALYSTS:
+  Beneficial ownership chain terminates at Boreal Logistics FZE.
+  Cross-reference wire transfers dated 2026-11-12 through 2026-11-19.
+======================================================================

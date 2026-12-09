@@ -1,0 +1,60 @@
+{
+  "id": "osint",
+  "name": "Investigative & OSINT Board",
+  "description": "Link-analysis workspace for entities, documentary evidence, timelines, and hypotheses with pre-pin EXIF/metadata warnings.",
+  "icon": "🔍",
+  "exifWarning": true,
+  "offlinePhotoQueue": false,
+  "syncTaskList": false,
+  "cardTypes": [
+    {
+      "id": "entity",
+      "label": "Entity (Person / Org)",
+      "color": "#38bdf8",
+      "icon": "👤",
+      "defaultFields": { "entityKind": "Organization", "jurisdiction": "", "confidence": "Medium" }
+    },
+    {
+      "id": "evidence",
+      "label": "Evidence Document",
+      "color": "#f59e0b",
+      "icon": "📄",
+      "defaultFields": { "source": "", "hash": "", "verification": "Unverified" }
+    },
+    {
+      "id": "event",
+      "label": "Event / Timestamp",
+      "color": "#a78bfa",
+      "icon": "🕒",
+      "defaultFields": { "eventDate": "", "location": "", "corroborated": "No" }
+    },
+    {
+      "id": "hypothesis",
+      "label": "Hypothesis",
+      "color": "#f43f5e",
+      "icon": "💡",
+      "defaultFields": { "confidence": "Low", "counterEvidence": "" }
+    }
+  ],
+  "edgeLabels": [
+    "Financial Link",
+    "Alias",
+    "Witnessed",
+    "Owns",
+    "Verified By",
+    "Contradicts",
+    "Supplies"
+  ],
+  "statuses": [
+    { "id": "lead", "label": "Lead", "color": "#64748b" },
+    { "id": "corroborating", "label": "Corroborating", "color": "#f59e0b" },
+    { "id": "verified", "label": "Verified", "color": "#10b981" },
+    { "id": "disputed", "label": "Disputed", "color": "#ef4444" }
+  ],
+  "customFieldSchema": [
+    { "key": "jurisdiction", "label": "Jurisdiction / Region", "type": "text" },
+    { "key": "eventDate", "label": "Timestamp (ISO / UTC)", "type": "text" },
+    { "key": "confidence", "label": "Confidence", "type": "select", "options": ["Low", "Medium", "High", "Confirmed"] },
+    { "key": "source", "label": "Source / Provenance", "type": "text" }
+  ]
+}

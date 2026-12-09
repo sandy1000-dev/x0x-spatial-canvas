@@ -1,0 +1,6 @@
+tx_id,date_utc,sender_entity,sender_iban_masked,receiver_entity,receiver_iban_masked,amount_usd,currency,memo_code,status
+TX-9001,2026-11-12T10:14:00Z,Boreal Logistics FZE,AE44****8821,Northstar Maritime Holdings Ltd,CY17****4918,420000.00,USD,CHARTER-ADV-8841,CLEARED
+TX-9002,2026-11-14T15:42:00Z,Northstar Maritime Holdings Ltd,CY17****4918,Levant Bunker & Supply LLC,LB81****3302,118500.00,USD,FUEL-LOT-B14,CLEARED
+TX-9003,2026-11-17T21:08:00Z,Northstar Maritime Holdings Ltd,CY17****4918,Caspian Chartering Desk,CH93****9011,265000.00,USD,STS-ESCROW-HALCYON,CLEARED
+TX-9004,2026-11-18T19:30:00Z,Caspian Chartering Desk,CH93****9011,E. Vancova Personal Escrow,MT84****6120,48000.00,USD,CONSULTING-FEE-NOV,FLAGGED
+TX-9005,2026-11-19T08:05:00Z,Northstar Maritime Holdings Ltd,CY17****4918,Port Agency Limassol,CY19****1104,19250.00,USD,BERTH-14-EXPEDITE,CLEARED

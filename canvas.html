@@ -364,6 +364,7 @@ aside.inspector.open { display: flex; }
   flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 11px;
 }
 .field-group { display: flex; flex-direction: column; gap: 4px; }
+.ins-conflict-hint { font-size: 10.5px; color: #fbbf24; line-height: 1.35; overflow-wrap: anywhere; }
 .field-group label { font-size: 11px; font-weight: 600; color: var(--text-2); }
 .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .dropzone {
@@ -4112,15 +4113,27 @@ const app = {
 
   closeInspector() {
     this.selectedCardId = null;
+    this._inspectorHtml = null;
     document.getElementById("inspector").classList.remove("open");
     if (this.view === "canvas") this.renderCards();
   },
 
+  /* The inspector is rebuilt whenever the board re-renders, which happens on every sync. A rebuild
+   * must never cost the user what they are typing: it is skipped when nothing shown would change,
+   * and otherwise unsaved text, the caret and scroll positions are carried over to the new fields. */
   renderInspector() {
     const card = this.cards.get(this.selectedCardId);
     const drawer = document.getElementById("inspector");
-    if (!card || card.deleted) { drawer.classList.remove("open"); return; }
+    if (!card || card.deleted) { drawer.classList.remove("open"); this._inspectorHtml = null; return; }
     drawer.classList.add("open");
+    // Called while one of our own field handlers is saving: rebuild once that event (and the
+    // focus move of a Tab press) has finished, so the rebuild sees where focus really went.
+    if (this._inspectorCommitDepth > 0) {
+      if (!this._inspectorDeferred) {
+        this._inspectorDeferred = setTimeout(() => { this._inspectorDeferred = null; this.renderInspector(); }, 0);
+      }
+      return;
+    }
 
     const tpl = this.getActiveTemplate();
     const dis = this.readOnly ? "disabled" : "";
@@ -4128,10 +4141,10 @@ const app = {
 
     document.getElementById("inspector-title").textContent = `Card Inspector`;
     const body = document.getElementById("inspector-body");
-    body.innerHTML = `
+    const html = `
       <div class="field-group">
         <label>Title</label>
-        <input type="text" id="ins-title" value="${escHtml(card.title)}" ${dis}>
+        <input type="text" id="ins-title" data-draft="title" value="${escHtml(card.title)}" ${dis}>
       </div>
       <div class="row-2">
         <div class="field-group">
@@ -4161,11 +4174,11 @@ const app = {
       </div>
       <div class="field-group">
         <label>Markdown Body (supports **bold**, *italic*, \`code\`, lists, [links](url))</label>
-        <textarea id="ins-body" rows="5" ${dis}>${escHtml(card.body || "")}</textarea>
+        <textarea id="ins-body" data-draft="body" rows="5" ${dis}>${escHtml(card.body || "")}</textarea>
       </div>
       <div class="field-group">
         <label>Tags (comma-separated)</label>
-        <input type="text" id="ins-tags" value="${escHtml((card.tags || []).join(", "))}" placeholder="urgent, verified" ${dis}>
+        <input type="text" id="ins-tags" data-draft="tags" value="${escHtml((card.tags || []).join(", "))}" placeholder="urgent, verified" ${dis}>
       </div>
 
       ${(tpl.customFieldSchema || []).length ? `
@@ -4181,7 +4194,7 @@ const app = {
                 </select></div>`;
             }
             return `<div class="field-group"><label>${escHtml(f.label)}</label>
-              <input type="text" class="ins-cf" data-key="${escHtml(f.key)}" value="${escHtml(val)}" ${dis}></div>`;
+              <input type="text" class="ins-cf" data-key="${escHtml(f.key)}" data-draft="cf:${escHtml(f.key)}" value="${escHtml(val)}" ${dis}></div>`;
           }).join("")}
         </div>` : ""}
 
@@ -4253,9 +4266,17 @@ const app = {
       ${!this.readOnly ? `<button class="danger" style="justify-content:center;" ${uiAct("deleteCard", card.id)}>🗑 Delete Card</button>` : ""}
     `;
 
+    if (this._inspectorCardId === card.id && this._inspectorHtml === html) return; // nothing shown changed
+    const saved = this._inspectorCardId === card.id ? this.captureInspectorState() : null;
+    this._inspectorRebuilding = true; // removing a focused field can fire its change/blur handlers
+    try { body.innerHTML = html; } finally { this._inspectorRebuilding = false; }
+    this._inspectorCardId = card.id;
+    this._inspectorHtml = html;
+
     if (!this.readOnly) {
-      const bind = (id, fn) => document.getElementById(id)?.addEventListener("change", fn);
-      bind("ins-title", e => this.updateCardFields(card.id, { title: e.target.value }));
+      const bind = (id, fn) => document.getElementById(id)?.addEventListener("change", e => {
+        if (!this._inspectorRebuilding) this.commitInspector(() => fn(e));
+      });
       bind("ins-type", e => {
         const ct = tpl.cardTypes.find(t => t.id === e.target.value);
         this.updateCardFields(card.id, { type: e.target.value, color: ct?.color || card.color });
@@ -4263,12 +4284,19 @@ const app = {
       bind("ins-status", e => this.updateCardFields(card.id, { status: e.target.value }));
       bind("ins-layer", e => this.updateCardFields(card.id, { layerId: e.target.value }));
       bind("ins-color", e => this.updateCardFields(card.id, { color: e.target.value }));
-      bind("ins-body", e => this.updateCardFields(card.id, { body: e.target.value }));
-      bind("ins-tags", e => this.updateCardFields(card.id, { tags: e.target.value.split(",").map(x => x.trim()).filter(Boolean) }));
-      body.querySelectorAll(".ins-cf").forEach(inp => {
+      // Text fields save when they lose focus or change, and only if they differ from the card.
+      // Listening to blur as well matters: a draft carried over a rebuild was put back by script,
+      // and the browser fires no change event for that unless the user types again.
+      body.querySelectorAll("[data-draft]").forEach(el => {
+        const save = () => { if (!this._inspectorRebuilding) this.commitInspectorDraft(card.id, el); };
+        el.addEventListener("change", save);
+        el.addEventListener("blur", save);
+      });
+      body.querySelectorAll("select.ins-cf").forEach(inp => {
         inp.addEventListener("change", () => {
+          if (this._inspectorRebuilding) return;
           const cf = { ...(this.cards.get(card.id)?.customFields || {}), [inp.dataset.key]: inp.value };
-          this.updateCardFields(card.id, { customFields: cf });
+          this.commitInspector(() => this.updateCardFields(card.id, { customFields: cf }));
         });
       });
       const dz = document.getElementById("ins-dropzone");
@@ -4280,6 +4308,85 @@ const app = {
         e.target.value = "";
         if (picked.length) this.handleFileDropOnCard(card.id, picked);
       });
+    }
+    if (saved) this.restoreInspectorState(saved);
+  },
+
+  commitInspector(fn) {
+    this._inspectorCommitDepth = (this._inspectorCommitDepth || 0) + 1;
+    try { fn(); } finally { this._inspectorCommitDepth--; }
+  },
+
+  commitInspectorDraft(cardId, el) {
+    const cur = this.cards.get(cardId);
+    if (!cur || cur.deleted || this.readOnly) return;
+    const k = el.dataset.draft;
+    let patch = null;
+    if (k === "title") {
+      if (el.value !== (cur.title || "")) patch = { title: el.value };
+    } else if (k === "body") {
+      if (el.value !== (cur.body || "")) patch = { body: el.value };
+    } else if (k === "tags") {
+      const tags = el.value.split(",").map(x => x.trim()).filter(Boolean);
+      if (JSON.stringify(tags) !== JSON.stringify(cur.tags || [])) patch = { tags };
+    } else if (k.startsWith("cf:")) {
+      const key = k.slice(3);
+      if (el.value !== String(cur.customFields?.[key] ?? "")) patch = { customFields: { ...(cur.customFields || {}), [key]: el.value } };
+    }
+    if (patch) this.commitInspector(() => this.updateCardFields(cardId, patch));
+  },
+
+  /* Unsaved text (a field whose value differs from what was last rendered into it), the focused
+   * field with its selection, and scroll positions. */
+  captureInspectorState() {
+    const body = document.getElementById("inspector-body");
+    const drafts = [];
+    body.querySelectorAll("[data-draft]").forEach(el => {
+      const conflicted = el.dataset.conflict !== undefined;
+      if (el.value !== el.defaultValue || conflicted) {
+        drafts.push({ key: el.dataset.draft, value: el.value, base: el.defaultValue, conflicted });
+      }
+    });
+    const a = document.activeElement;
+    let focus = null;
+    if (a && body.contains(a)) {
+      focus = a.dataset.draft
+        ? { draft: a.dataset.draft, start: a.selectionStart, end: a.selectionEnd, dir: a.selectionDirection, scrollTop: a.scrollTop }
+        : (a.id ? { id: a.id } : null);
+    }
+    return { drafts, focus, scrollTop: body.scrollTop };
+  },
+
+  restoreInspectorState(saved) {
+    const body = document.getElementById("inspector-body");
+    const find = key => body.querySelector(`[data-draft="${CSS.escape(key)}"]`);
+    for (const d of saved.drafts) {
+      const el = find(d.key);
+      if (!el) continue;
+      const theirs = el.defaultValue; // what the card holds now
+      if (d.value === theirs) continue; // the draft has become the saved value: nothing to keep
+      // Someone else changed this field while it was being edited here. Keep the user's text and
+      // say so, showing the other version, because saving will replace it.
+      el.value = d.value;
+      if (d.conflicted || theirs !== d.base) {
+        const conflict = theirs;
+        el.dataset.conflict = "";
+        const hint = document.createElement("div");
+        hint.className = "ins-conflict-hint";
+        const shown = conflict.length > 140 ? conflict.slice(0, 140) + "…" : conflict;
+        hint.textContent = `⚠ Someone else changed this while you were typing. Leaving the field saves your text over theirs. Theirs: "${shown}"`;
+        el.insertAdjacentElement("afterend", hint);
+      }
+    }
+    body.scrollTop = saved.scrollTop;
+    const f = saved.focus;
+    const el = f && (f.draft ? find(f.draft) : document.getElementById(f.id));
+    if (el && !el.disabled) {
+      el.focus({ preventScroll: true });
+      if (f.draft && f.start !== null && f.start !== undefined) {
+        try { el.setSelectionRange(f.start, f.end, f.dir || "none"); } catch {}
+        el.scrollTop = f.scrollTop;
+      }
     }
   },
 

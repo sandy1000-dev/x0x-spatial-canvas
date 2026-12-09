@@ -9,7 +9,16 @@
  *   - POST /api/autonomi/upload (runs `ant file upload --public --json` using SECRET_KEY env)
  *
  * Usage:
- *   node scripts/dev-server.js [--port 8787] [--simulate-autonomi]
+ *   node scripts/dev-server.js [--port 8787] [--simulate-autonomi] [--allow-origin http://host:port]
+ *
+ * Security model: the /api/* endpoints can spend Autonomi wallet funds (SECRET_KEY) and read
+ * received P2P files, so they only answer this server's own origin (the page it serves).
+ *   - Host header must be 127.0.0.1:<port> or localhost:<port> (blocks DNS-rebinding).
+ *   - Browser requests from any other origin are refused (Origin / Sec-Fetch-Site checks).
+ *     Pass --allow-origin (repeatable) if you deliberately serve canvas.html from elsewhere
+ *     and point it here with ?bridge=.
+ *   - Only canvas.html, templates/ and demo-investigation/ are served as static files
+ *     (never dotfiles such as .tmp-test-peers/<peer>/data/api-token or .git/).
  */
 
 import http from "node:http";
@@ -30,9 +39,65 @@ let simulateAutonomi = false;
 const antBin = process.env.ANT_BIN || "ant";
 const evmNetwork = process.env.ANT_EVM_NETWORK || "";
 
+const extraAllowedOrigins = new Set();
+
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === "--port") port = Number(process.argv[++i]) || 8787;
   else if (process.argv[i] === "--simulate-autonomi") simulateAutonomi = true;
+  else if (process.argv[i] === "--allow-origin") {
+    const o = String(process.argv[++i] || "").replace(/\/+$/, "");
+    if (/^https?:\/\/[^/]+$/.test(o)) extraAllowedOrigins.add(o);
+    else { console.error(`[dev-server] Ignoring invalid --allow-origin "${o}" (expected http(s)://host:port)`); }
+  }
+}
+
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+const SELF_ORIGINS = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+const isAllowedOrigin = (o) => SELF_ORIGINS.has(o) || extraAllowedOrigins.has(o);
+
+/**
+ * Decide whether a request may proceed. Returns null if OK, or [status, message] to refuse.
+ * Browsers always attach Origin to cross-origin fetches and to every POST, and modern browsers
+ * attach Sec-Fetch-Site to everything (including <img>/navigation GETs that carry no Origin).
+ * Non-browser clients (curl, scripts) send neither and are allowed: they already run locally.
+ */
+function checkRequestOrigin(req, isApi) {
+  const host = String(req.headers.host || "").toLowerCase();
+  if (!ALLOWED_HOSTS.has(host)) return [421, `Refusing request for unexpected Host "${host}"`];
+  if (!isApi) return null;
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    if (!isAllowedOrigin(origin)) return [403, `Origin "${origin}" is not allowed to use this bridge`];
+    return null;
+  }
+  const site = req.headers["sec-fetch-site"];
+  if (site !== undefined && site !== "same-origin" && site !== "none") {
+    return [403, `Cross-site request refused (Sec-Fetch-Site: ${site})`];
+  }
+  return null;
+}
+
+/** CORS headers only for explicitly allowed *other* origins; same-origin needs none. */
+function corsHeaders(req) {
+  const origin = req.headers.origin;
+  if (origin && extraAllowedOrigins.has(origin)) {
+    return {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Vary": "Origin"
+    };
+  }
+  return { "Vary": "Origin" };
+}
+
+// Static files that may be served. Everything else (dotfiles, .tmp-test-peers/, .git/,
+// scripts/, archivist-agent.js, ...) is 404.
+function isServableStatic(relPosix) {
+  if (relPosix.split("/").some(seg => seg.startsWith("."))) return false;
+  return relPosix === "canvas.html" ||
+    /^templates\/[A-Za-z0-9._-]+\.json$/.test(relPosix) ||
+    /^demo-investigation\/[A-Za-z0-9._-]+$/.test(relPosix);
 }
 
 const STAGE_DIR = path.join(os.tmpdir(), "x0x-canvas-staged-files");
@@ -55,32 +120,13 @@ const MIME = {
   ".svg": "image/svg+xml"
 };
 
-function isAllowedTransferPath(p) {
-  if (!p) return false;
-  const resolved = path.resolve(p);
+/**
+ * Directories where x0xd / this bridge put P2P transfer files. Only x0x's own data dirs
+ * (x0x, x0x-<instance>) are included — not every app's folder under Application Support.
+ */
+function listTransferDirs() {
   const home = os.homedir();
-  const allowedRoots = [
-    path.resolve(STAGE_DIR),
-    path.resolve(ROOT_DIR, ".tmp-test-peers"),
-    path.resolve(home, "Downloads", "x0x"),
-    path.resolve(home, "Library", "Application Support"),
-    path.resolve(home, ".local", "share")
-  ];
-  const inRoot = allowedRoots.some(r => resolved.startsWith(r + path.sep));
-  if (!inRoot) return false;
-  // Require path to be inside a transfers or staged-files directory for extra safety
-  return resolved.includes(`${path.sep}transfers${path.sep}`) ||
-         resolved.startsWith(path.resolve(STAGE_DIR) + path.sep) ||
-         resolved.startsWith(path.resolve(home, "Downloads", "x0x") + path.sep);
-}
-
-function findTransferFileBySha256(targetSha) {
-  if (!targetSha || !/^[0-9a-f]{64}$/i.test(targetSha)) return null;
-  const dirs = [
-    STAGE_DIR,
-    path.join(os.homedir(), "Downloads", "x0x")
-  ];
-  // Check .tmp-test-peers/*/data/transfers
+  const dirs = [STAGE_DIR, path.join(home, "Downloads", "x0x")];
   const tmpPeers = path.join(ROOT_DIR, ".tmp-test-peers");
   if (fs.existsSync(tmpPeers)) {
     for (const d of fs.readdirSync(tmpPeers)) {
@@ -88,14 +134,35 @@ function findTransferFileBySha256(targetSha) {
       dirs.push(path.join(tmpPeers, d, "home", "Downloads", "x0x"));
     }
   }
-  // Check default x0x data dirs
-  for (const base of [path.join(os.homedir(), "Library", "Application Support"), path.join(os.homedir(), ".local", "share")]) {
+  for (const base of [path.join(home, "Library", "Application Support"), path.join(home, ".local", "share")]) {
     if (fs.existsSync(base)) {
       for (const d of fs.readdirSync(base)) {
         if (d === "x0x" || d.startsWith("x0x-")) dirs.push(path.join(base, d, "transfers"));
       }
     }
   }
+  return dirs;
+}
+
+function realpathOrNull(p) {
+  try { return fs.realpathSync(p); } catch { return null; }
+}
+
+function isAllowedTransferPath(p) {
+  if (!p || typeof p !== "string") return false;
+  // Resolve symlinks so a link inside a transfers dir can't point elsewhere on disk.
+  const real = realpathOrNull(path.resolve(p));
+  if (!real) return false;
+  if (path.basename(real).startsWith(".")) return false;
+  return listTransferDirs().some(dir => {
+    const root = realpathOrNull(dir);
+    return root && real.startsWith(root + path.sep);
+  });
+}
+
+function findTransferFileBySha256(targetSha) {
+  if (!targetSha || !/^[0-9a-f]{64}$/i.test(targetSha)) return null;
+  const dirs = listTransferDirs();
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
     for (const fn of fs.readdirSync(dir)) {
@@ -132,12 +199,20 @@ function sendJSON(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type"
+    "X-Content-Type-Options": "nosniff",
+    ...(res.req ? corsHeaders(res.req) : {})
   });
   res.end(body);
 }
+
+// Received P2P files are attacker-supplied. Serve them only as inert types, sandboxed, so that
+// even navigating to /api/transfer-file directly can never run script on this origin.
+const TRANSFER_SAFE_MIME = {
+  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+  ".webp": "image/webp", ".pdf": "application/pdf",
+  ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+  ".csv": "text/plain; charset=utf-8", ".json": "text/plain; charset=utf-8"
+};
 
 function writeStagedFile(filename, b64) {
   const safe = path.basename(filename || "upload.bin").replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -149,24 +224,33 @@ function writeStagedFile(filename, b64) {
 }
 
 const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://127.0.0.1:${port}`);
+  const isApi = url.pathname.startsWith("/api/");
+
+  const refused = checkRequestOrigin(req, isApi || req.method === "OPTIONS");
+  if (refused) {
+    res.writeHead(refused[0], { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" });
+    return res.end(refused[1]);
+  }
+
   if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type"
-    });
+    // Only reached for allowed origins; same-origin requests never preflight.
+    res.writeHead(204, corsHeaders(req));
     return res.end();
   }
 
-  const url = new URL(req.url, `http://127.0.0.1:${port}`);
+  // POSTs must be JSON: a cross-site <form> can't send that without a CORS preflight.
+  if (isApi && req.method === "POST" && !/^application\/json\b/i.test(String(req.headers["content-type"] || ""))) {
+    return sendJSON(res, 415, { error: "Content-Type must be application/json" });
+  }
 
   try {
     if (req.method === "GET" && url.pathname === "/api/transfer-file") {
       const reqPath = url.searchParams.get("path");
       const reqSha = url.searchParams.get("sha256");
       let filePath = null;
-      if (reqPath && isAllowedTransferPath(reqPath) && fs.existsSync(reqPath)) {
-        filePath = path.resolve(reqPath);
+      if (reqPath && isAllowedTransferPath(reqPath)) {
+        filePath = fs.realpathSync(path.resolve(reqPath));
       } else if (reqSha) {
         filePath = findTransferFileBySha256(reqSha);
       }
@@ -182,10 +266,12 @@ const server = http.createServer(async (req, res) => {
       }
       const ext = path.extname(filePath).toLowerCase();
       res.writeHead(200, {
-        "Content-Type": MIME[ext] || "application/octet-stream",
+        "Content-Type": TRANSFER_SAFE_MIME[ext] || "application/octet-stream",
         "Content-Length": buf.length,
-        "Access-Control-Allow-Origin": "*",
-        "Content-Disposition": `inline; filename="${path.basename(filePath).replace(/"/g, "")}"`
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+        ...corsHeaders(req),
+        "Content-Disposition": `inline; filename="${path.basename(filePath).replace(/[^A-Za-z0-9._ -]/g, "_")}"`
       });
       return res.end(buf);
     }
@@ -252,15 +338,23 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Serve static workspace files (canvas.html, templates/*.json)
-    let relPath = decodeURIComponent(url.pathname === "/" ? "/canvas.html" : url.pathname);
-    const fullPath = path.resolve(ROOT_DIR, "." + relPath);
-    if (!fullPath.startsWith(ROOT_DIR) || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
-      res.writeHead(404, { "Content-Type": "text/plain" });
+    // Serve static workspace files: allowlist only (canvas.html, templates/*.json, demo-investigation/*)
+    const notFound = () => {
+      res.writeHead(404, { "Content-Type": "text/plain", "X-Content-Type-Options": "nosniff" });
       return res.end("Not found");
-    }
-    const ext = path.extname(fullPath);
-    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+    };
+    if (req.method !== "GET" && req.method !== "HEAD") return notFound();
+    let relPosix;
+    try { relPosix = decodeURIComponent(url.pathname === "/" ? "/canvas.html" : url.pathname); }
+    catch { return notFound(); }
+    relPosix = path.posix.normalize(relPosix).replace(/^\/+/, "");
+    if (relPosix.includes("\0") || relPosix.split("/").includes("..") || !isServableStatic(relPosix)) return notFound();
+    const fullPath = realpathOrNull(path.join(ROOT_DIR, ...relPosix.split("/")));
+    const rootReal = realpathOrNull(ROOT_DIR);
+    if (!fullPath || !rootReal || !fullPath.startsWith(rootReal + path.sep) || !fs.statSync(fullPath).isFile()) return notFound();
+    const ext = path.extname(fullPath).toLowerCase();
+    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream", "X-Content-Type-Options": "nosniff" });
+    if (req.method === "HEAD") return res.end();
     fs.createReadStream(fullPath).pipe(res);
   } catch (err) {
     const detail = err.stderr || err.stdout || err.message;

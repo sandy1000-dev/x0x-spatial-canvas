@@ -159,3 +159,5 @@ Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in th
 - No credentials, bearer tokens, or EVM private keys are hardcoded anywhere in this repository.
 - `x0xd` durable API tokens entered in the UI live only in `sessionStorage` and are exchanged for short-lived `/auth/session` tokens before opening WebSockets (`/ws?token=<session_token>`).
 - Keep `x0xd` and `scripts/dev-server.js` bound strictly to `127.0.0.1` loopback.
+- `scripts/dev-server.js` only answers its own origin: requests with a foreign `Host` (DNS rebinding), a foreign `Origin`, or a cross-site `Sec-Fetch-Site` are refused, so other websites cannot spend your `SECRET_KEY` wallet or read received files. It serves only `canvas.html`, `templates/` and `demo-investigation/`. If you deliberately serve `canvas.html` from another origin and point it at the bridge with `?bridge=`, start the server with `--allow-origin http://host:port`.
+- Everything a peer writes (cards, templates, edges, presence) is treated as untrusted: the UI never puts peer data into inline event handlers or CSS, and the file viewer forces safe content types for peer-supplied files.

@@ -14,7 +14,7 @@ No build step or frontend bundler is required — [canvas.html](canvas.html) is 
 | **Delegated Archivist Node** | `archivist-agent.js` | Zero-dependency Node.js background worker that joins your x0x group, listens for `#pin-request` gossip & P2P transfers, uploads payloads via `ant file upload --public`, and writes `ant://<datamap>` pointers back onto the shared CRDT card/board. |
 | **Local Dev & Autonomi Bridge** | `scripts/dev-server.js` | Loopback (`127.0.0.1`) static server for `x0xd` CORS compatibility, plus optional one-click `ant file cost`/`upload` Direct Wallet endpoints, `/api/stage-file` for `x0xd /files/send`, and `/api/transfer-file` for viewing accepted P2P files in-browser. |
 | **Two-Peer Local Testbed** | `scripts/test-two-peers.sh` | Spins up two isolated local `x0xd` instances (`alice` & `bob`) + local server for side-by-side browser testing without touching `~/.x0x/`. |
-| **Automated Test Suite** | `scripts/run-tests.mjs` | Runs all 15 tests (browser-only checks plus live tests against real `x0xd` daemons + `archivist-agent.js`) and prints a pass/fail summary. |
+| **Automated Test Suite** | `scripts/run-tests.mjs` | Runs all 16 tests (browser-only checks plus live tests against real `x0xd` daemons + `archivist-agent.js`) and prints a pass/fail summary. |
 | **Use-Case Templates** | `templates/*.json` | Standalone JSON schemas for *Investigative & OSINT*, *Field Inspection & Site Audit*, and *Multi-Agent / Research War-Room* (also embedded inside `canvas.html`). |
 | **Dummy OSINT Investigation Pack** | `demo-investigation/` | Fictional *"Operation Northstar"* maritime investigation pack (registry extract, wire ledger CSV, AIS log JSON, Manifest PDF, restricted witness notes, EXIF/GPS-tagged JPEG, PNG with `tEXt` metadata, and clean scan) ready to drag-and-drop onto cards. |
 
@@ -55,7 +55,7 @@ Launch two isolated local `x0xd` daemons (`Alice` on `:19711` and `Bob` on `:197
 ./scripts/test-two-peers.sh --prejoin --with-archivist
 ```
 
-Open the two printed URLs side-by-side (`http://127.0.0.1:8787/canvas.html?api=...`) and drag files from `demo-investigation/` onto cards to test EXIF stripping, P2P file transfers, layered groups, offline conflict merging, and frozen HTML exports. See [demo-investigation/README-SCENARIO.md](demo-investigation/README-SCENARIO.md) for a guided 5-minute scenario.
+Open the two printed URLs side-by-side (`http://127.0.0.1:8787/canvas.html?daemon=alice...`; they carry no API token, see [Connecting without a token in the link](#connecting-without-a-token-in-the-link)) and drag files from `demo-investigation/` onto cards to test EXIF stripping, P2P file transfers, layered groups, offline conflict merging, and frozen HTML exports. See [demo-investigation/README-SCENARIO.md](demo-investigation/README-SCENARIO.md) for a guided 5-minute scenario.
 
 ---
 
@@ -70,19 +70,13 @@ Open the two printed URLs side-by-side (`http://127.0.0.1:8787/canvas.html?api=.
    x0x start
    x0x health      # verify ok: true and peers > 0
    ```
-2. Print your local daemon API token:
-   ```bash
-   # macOS
-   cat "$HOME/Library/Application Support/x0x/api-token"
-   # Linux
-   cat ~/.local/share/x0x/api-token
-   ```
-3. Serve `canvas.html` locally on loopback:
+2. Serve `canvas.html` locally on loopback:
    ```bash
    node scripts/dev-server.js --port 8787
    ```
    *(Add `--simulate-autonomi` for dry-run Data Maps, or export `SECRET_KEY="0x..."` for live Autonomi uploads.)*
-4. Open `http://127.0.0.1:8787/canvas.html` → click the top-right status pill → enter `http://127.0.0.1:12700`, your display name, and your `api-token` → **Connect**.
+3. Open `http://127.0.0.1:8787/canvas.html`. It connects to your local `x0xd` by itself: the dev server reads the daemon's `api-token` file, so there is nothing to paste. (Without the dev server, click the top-right status pill and enter `http://127.0.0.1:12700` and the token from `~/Library/Application Support/x0x/api-token` on macOS or `~/.local/share/x0x/api-token` on Linux.)
+4. Click the top-right status pill to set your display name.
 5. Open **🔐 Groups & Layers** → create a `private_secure` group → click **📋 Copy Invite** (`x0x://invite/...`). Send that signed invite token to Machine 2 (it contains no API token or private keys).
 
 ### On Machine 2 (Remote Location)
@@ -92,19 +86,12 @@ Open the two printed URLs side-by-side (`http://127.0.0.1:8787/canvas.html?api=.
    x0x start
    x0x health      # wait until peers > 0
    ```
-2. Read Machine 2's own `api-token`:
-   ```bash
-   # macOS
-   cat "$HOME/Library/Application Support/x0x/api-token"
-   # Linux
-   cat ~/.local/share/x0x/api-token
-   ```
-3. Serve `canvas.html` locally on Machine 2:
+2. Serve `canvas.html` locally on Machine 2:
    ```bash
    node scripts/dev-server.js --port 8787
    ```
-4. Open `http://127.0.0.1:8787/canvas.html` → connect using Machine 2's `api-token` → open **🔐 Groups & Layers** → paste the `x0x://invite/...` link from Machine 1 → click **🔗 Join Group & Sync CRDT**.
-5. Both machines now share the TreeKEM-encrypted `👥2` group layer: cards, edges, live cursors, offline reconnect merges, and SHA-256 verified P2P file transfers sync directly between locations!
+3. Open `http://127.0.0.1:8787/canvas.html` (it connects to Machine 2's own `x0xd` by itself) → open **🔐 Groups & Layers** → paste the `x0x://invite/...` link from Machine 1 → click **🔗 Join Group & Sync CRDT**.
+4. Both machines now share the TreeKEM-encrypted `👥2` group layer: cards, edges, live cursors, offline reconnect merges, and SHA-256 verified P2P file transfers sync directly between locations!
 
 ### Cross-Machine Connectivity Checks
 
@@ -115,6 +102,21 @@ x0x peers                        # verify connected gossip peers
 x0x group list                   # confirm both machines show the same group_id
 x0x diagnostics connectivity     # inspect NAT traversal / QUIC reachability
 ```
+
+---
+
+## Connecting without a token in the link
+
+`scripts/dev-server.js` reads each daemon's `api-token` file and gives the token to its own canvas page (`GET /api/daemon`), so links never carry it:
+
+- With no `--daemon` flags, it serves this machine's own `x0xd` as `default`: open `http://127.0.0.1:8787/canvas.html`.
+- To serve other daemons, name each one, then open `canvas.html?daemon=<name>`:
+  ```bash
+  node scripts/dev-server.js --daemon alice=127.0.0.1:19711,/path/to/alice/api-token \
+                             --daemon bob=127.0.0.1:19712,/path/to/bob/api-token
+  ```
+
+Only the dev server's own page gets a token. Other websites, pages allowed with `--allow-origin` (which may use the file bridge only), cross-site links and other host names are refused.
 
 ---
 
@@ -161,7 +163,7 @@ Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in th
 
 ## Automated Verification & Zero-Daemon Mock Mode
 
-- Run every test with one command (needs Node 20+, Google Chrome and `x0xd` on your PATH; about 8 minutes):
+- Run every test with one command (needs Node 20+, Google Chrome and `x0xd` on your PATH; about 9 minutes):
   ```bash
   node scripts/run-tests.mjs
   ```
@@ -176,6 +178,7 @@ Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in th
 ## Security Notes
 
 - No credentials, bearer tokens, or EVM private keys are hardcoded anywhere in this repository.
+- The `x0xd` API token never needs to be in a link. A token in the address bar ends up in browser history (and synced history), screenshots and screen shares, so `scripts/dev-server.js` hands it to the canvas instead. See [Connecting without a token in the link](#connecting-without-a-token-in-the-link). Old `?token=` links still work, but the canvas removes the token from the address bar straight away and warns you; it is already in the browser's history by then, so remove that entry. If such a link was shared or synced, change the token: stop `x0xd`, delete its `api-token` file and start it again; it creates a new token and refuses the old one.
 - `x0xd` durable API tokens entered in the UI live only in `sessionStorage` and are exchanged for short-lived `/auth/session` tokens before opening WebSockets (`/ws?token=<session_token>`).
 - Keep `x0xd` and `scripts/dev-server.js` bound strictly to `127.0.0.1` loopback.
 - `scripts/dev-server.js` only answers its own origin: requests with a foreign `Host` (DNS rebinding), a foreign `Origin`, or a cross-site `Sec-Fetch-Site` are refused, so other websites cannot spend your `SECRET_KEY` wallet or read received files. It serves only `canvas.html`, `templates/` and `demo-investigation/`. If you deliberately serve `canvas.html` from another origin and point it at the bridge with `?bridge=`, start the server with `--allow-origin http://host:port`.

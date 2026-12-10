@@ -2097,6 +2097,17 @@ const app = {
     const paramName = params.get("name");
     const paramBridge = params.get("bridge");
     const paramGroup = params.get("group");
+    const paramDaemon = params.get("daemon");
+
+    // A token in the address bar ends up in browser history, synced history, screenshots and
+    // screen shares. Old ?token= links still work, but the token is taken out of the address bar
+    // at once (from here on it lives only in this tab's sessionStorage) and the user is warned.
+    if (paramToken) {
+      const clean = new URL(location.href);
+      clean.searchParams.delete("token");
+      try { history.replaceState(history.state, "", clean.pathname + clean.search + clean.hash); } catch {}
+      this._tokenWasInUrl = true;
+    }
 
     if (paramName) this.displayName = paramName;
     else this.displayName = sessionStorage.getItem("x0x_display_name") || `Operator-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
@@ -2142,8 +2153,37 @@ const app = {
       return;
     }
 
+    // No token in the link: ask the local dev server (scripts/dev-server.js), which reads the
+    // daemon's token file and gives it only to its own page. ?daemon=<name> picks one of the
+    // daemons it was started with; without it, this machine's own x0xd ("default") is used
+    // unless this tab already has a connection or the link names another API address.
+    let connectApi = savedApi, connectToken = savedToken;
+    if (!paramToken && this.bridgeUrl && (paramDaemon || (!savedToken && !paramApi))) {
+      const name = paramDaemon || "default";
+      try {
+        const r = await fetch(`${this.bridgeUrl.replace(/\/+$/, "")}/api/daemon?name=${encodeURIComponent(name)}`, { cache: "no-store" });
+        const d = await r.json().catch(() => ({}));
+        if (r.ok && d.token && d.api) {
+          connectApi = d.api; connectToken = d.token;
+          document.getElementById("cfg-api-url").value = connectApi;
+          document.getElementById("cfg-api-token").value = connectToken;
+        } else if (paramDaemon) {
+          throw new Error(d.error || `the dev server has no daemon "${name}"`);
+        }
+      } catch (err) {
+        if (paramDaemon) {
+          this.enterArchiveOrOfflineFallback(null, `Could not get daemon "${name}" from the local dev server (${err.message}). Start scripts/dev-server.js with --daemon ${name}=host:port,/path/to/api-token, or click the status pill to enter your api-token.`);
+          return;
+        }
+      }
+    }
+
+    if (this._tokenWasInUrl) {
+      this._tokenWasInUrl = false;
+      this.toast("This link contained your x0xd API token, so it is now in this browser's history. Open the canvas through scripts/dev-server.js instead (no token in the link), and remove this page from history.", "warn", 12000);
+    }
     try {
-      await this.connectLive(savedApi, savedToken, paramGroup);
+      await this.connectLive(connectApi, connectToken, paramGroup);
     } catch (err) {
       if (embedded) {
         this.loadEmbeddedSnapshot(embedded);
@@ -5594,13 +5634,13 @@ const app = {
       </div>`).join("") : "No snapshots pinned to Autonomi yet.";
   },
 
-  toast(msg, kind = "ok") {
+  toast(msg, kind = "ok", ms = 4200) {
     const stack = document.getElementById("toast-stack");
     const t = document.createElement("div");
     t.className = `toast ${kind}`;
     t.textContent = msg;
     stack.appendChild(t);
-    setTimeout(() => t.remove(), 4200);
+    setTimeout(() => t.remove(), ms);
   }
 };
 

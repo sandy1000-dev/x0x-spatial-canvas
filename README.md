@@ -14,7 +14,7 @@ No build step or frontend bundler is required — [canvas.html](canvas.html) is 
 | **Delegated Archivist Node** | `archivist-agent.js` | Zero-dependency Node.js background worker that joins your x0x group, listens for `#pin-request` gossip & P2P transfers, uploads payloads via `ant file upload --public`, and writes `ant://<datamap>` pointers back onto the shared CRDT card/board. |
 | **Local Dev & Autonomi Bridge** | `scripts/dev-server.js` | Loopback (`127.0.0.1`) static server for `x0xd` CORS compatibility, plus optional one-click `ant file cost`/`upload` Direct Wallet endpoints, `/api/stage-file` for `x0xd /files/send`, and `/api/transfer-file` for viewing accepted P2P files in-browser. |
 | **Two-Peer Local Testbed** | `scripts/test-two-peers.sh` | Spins up two isolated local `x0xd` instances (`alice` & `bob`) + local server for side-by-side browser testing without touching `~/.x0x/`. |
-| **Automated Test Suite** | `scripts/run-tests.mjs` | Runs all 14 tests (browser-only checks plus live tests against real `x0xd` daemons + `archivist-agent.js`) and prints a pass/fail summary. |
+| **Automated Test Suite** | `scripts/run-tests.mjs` | Runs all 15 tests (browser-only checks plus live tests against real `x0xd` daemons + `archivist-agent.js`) and prints a pass/fail summary. |
 | **Use-Case Templates** | `templates/*.json` | Standalone JSON schemas for *Investigative & OSINT*, *Field Inspection & Site Audit*, and *Multi-Agent / Research War-Room* (also embedded inside `canvas.html`). |
 | **Dummy OSINT Investigation Pack** | `demo-investigation/` | Fictional *"Operation Northstar"* maritime investigation pack (registry extract, wire ledger CSV, AIS log JSON, Manifest PDF, restricted witness notes, EXIF/GPS-tagged JPEG, PNG with `tEXt` metadata, and clean scan) ready to drag-and-drop onto cards. |
 
@@ -142,6 +142,8 @@ Gossip topics are open to anyone on the x0x network, so the Archivist only pays 
 
 Files sent by P2P transfer must come from the same member who asked for the pin, and must match the requested SHA-256.
 
+Requests are not lost when the Archivist is offline. Gossip isn't stored, so the canvas keeps each request it sends until the Archivist answers. It sends the request again (with the same request ID) as soon as an Archivist for that layer comes online, and every 30 seconds while one is online but silent. File requests are kept across page reloads; snapshot requests only while the page stays open. The Archivist confirms each request as soon as it takes it on. It answers a repeat with the request's current status instead of uploading again, and remembers finished requests in its `--work-dir` across restarts. It also skips the upload when the attachment is already pinned with the same SHA-256. Members are told why a request was refused for size or rate limits, and the attachment then shows **failed** to everyone instead of "pending" forever; anyone can click **🤖 #pin-request** to try again. A request also fails after 6 unanswered sends to an online Archivist, or 20 minutes without a result once it was taken on. Requests from non-members still get no answer.
+
 Snapshot pins are also refused if the snapshot lists a 🔒 restricted layer, has cards on a layer it does not list, or includes a layer whose group store marks it restricted. Current canvases already leave those out; this catches older or modified ones.
 
 ---
@@ -159,7 +161,7 @@ Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in th
 
 ## Automated Verification & Zero-Daemon Mock Mode
 
-- Run every test with one command (needs Node 20+, Google Chrome and `x0xd` on your PATH; about 6 minutes):
+- Run every test with one command (needs Node 20+, Google Chrome and `x0xd` on your PATH; about 8 minutes):
   ```bash
   node scripts/run-tests.mjs
   ```

@@ -14,7 +14,7 @@ No build step or frontend bundler is required — [canvas.html](canvas.html) is 
 | **Delegated Archivist Node** | `archivist-agent.js` | Zero-dependency Node.js background worker that joins your x0x group, listens for `#pin-request` gossip & P2P transfers, uploads payloads via `ant file upload --public`, and writes `ant://<datamap>` pointers back onto the shared CRDT card/board. |
 | **Local Dev & Autonomi Bridge** | `scripts/dev-server.js` | Loopback (`127.0.0.1`) static server for `x0xd` CORS compatibility, plus optional one-click `ant file cost`/`upload` Direct Wallet endpoints, `/api/stage-file` for `x0xd /files/send`, and `/api/transfer-file` for viewing accepted P2P files in-browser. |
 | **Two-Peer Local Testbed** | `scripts/test-two-peers.sh` | Spins up two isolated local `x0xd` instances (`alice` & `bob`) + local server for side-by-side browser testing without touching `~/.x0x/`. |
-| **Automated E2E Suite** | `scripts/verify-e2e.mjs` | Runs a 6-part integration test against two real `x0xd` daemons + `archivist-agent.js`. |
+| **Automated Test Suite** | `scripts/run-tests.mjs` | Runs all 12 tests (browser-only checks plus live tests against real `x0xd` daemons + `archivist-agent.js`) and prints a pass/fail summary. |
 | **Use-Case Templates** | `templates/*.json` | Standalone JSON schemas for *Investigative & OSINT*, *Field Inspection & Site Audit*, and *Multi-Agent / Research War-Room* (also embedded inside `canvas.html`). |
 | **Dummy OSINT Investigation Pack** | `demo-investigation/` | Fictional *"Operation Northstar"* maritime investigation pack (registry extract, wire ledger CSV, AIS log JSON, Manifest PDF, restricted witness notes, EXIF/GPS-tagged JPEG, PNG with `tEXt` metadata, and clean scan) ready to drag-and-drop onto cards. |
 
@@ -159,10 +159,16 @@ Switch presets anytime via the top-bar dropdown (persisted to `meta:board` in th
 
 ## Automated Verification & Zero-Daemon Mock Mode
 
-- Run the automated 6-part E2E suite against two real `x0xd` daemons + `archivist-agent.js`:
+- Run every test with one command (needs Node 20+, Google Chrome and `x0xd` on your PATH; about 6 minutes):
   ```bash
-  node scripts/verify-e2e.mjs
+  node scripts/run-tests.mjs
   ```
+- Run only the browser tests, which need no `x0xd` (about a minute):
+  ```bash
+  node scripts/run-tests.mjs --quick
+  ```
+- Run only some tests by name, e.g. `node scripts/run-tests.mjs privacy gossip`. Each test can also be run on its own; see the usage line at the top of each file in `scripts/`.
+- The runner prints one line per test and the output of any test that fails; full logs go to a temporary folder it names. Tests create their temporary files outside the repo and remove them when they finish.
 - Open `canvas.html?mode=mock` in two browser tabs to test live multiplayer cursors, CRDT sync, and offline conflict merging without running `x0xd`.
 
 ## Security Notes

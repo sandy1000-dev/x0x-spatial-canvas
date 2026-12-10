@@ -1,0 +1,64 @@
+// Mock mode: the main UI buttons and views still work (kanban, timeline, inspector, layers, file viewer).
+// Usage: node func-test.mjs <path-to-canvas.html>
+import { verdict, allTrue, cleanScan } from "./lib/verdict.mjs";
+import os from "node:os"; import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawn } from "node:child_process"; import fs from "node:fs"; import path from "node:path";
+const file = path.resolve(process.argv[2]); const cdpPort = 9335;
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), "x0x-canvas-chrome-prof-"));
+const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", ["--headless=new", `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`, "--no-first-run", "about:blank"], { stdio: "ignore" });
+const sleep = ms => new Promise(r => setTimeout(r, ms)); let wsUrl;
+for (let i = 0; i < 50 && !wsUrl; i++) { await sleep(200); try { wsUrl = (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()).find(t => t.type === "page")?.webSocketDebuggerUrl; } catch {} }
+const ws = new WebSocket(wsUrl); await new Promise(r => ws.addEventListener("open", r));
+let id = 0; const pending = new Map();
+ws.addEventListener("message", ev => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+const send = (method, params = {}) => new Promise(r => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const evalJs = async (e) => { const r = await send("Runtime.evaluate", { expression: e, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails).slice(0, 500)); return r.result.result.value; };
+await send("Page.navigate", { url: `${pathToFileURL(file).href}?mode=mock&name=Tester` });
+for (let i = 0; i < 50; i++) { await sleep(150); if (await evalJs("!!(window.app && app.mode==='mock' && app.layers.length)").catch(() => false)) break; }
+const R = await evalJs(`(async () => {
+  const r = {}; const tick = () => new Promise(x => setTimeout(x, 30));
+  app.switchTemplate("war-room"); await tick();
+  const before = app.cards.size;
+  document.querySelector('#card-type-buttons [data-act="addCard"]').click(); await tick();
+  r.addCardButton = app.cards.size === before + 1;
+  const weird = app.addCard("agent_task", 100, 100, { title: "Weird id" });
+  app.cards.delete(weird.id); weird.id = "crd_it's \\"quoted\\" <b>&"; app.cards.set(weird.id, weird);
+  app.setView("kanban"); await tick();
+  document.querySelector('.kanban-card[data-card-id="' + CSS.escape(weird.id) + '"]').click(); await tick();
+  r.kanbanSelectWeirdId = app.selectedCardId === weird.id;
+  const claim = [...document.querySelectorAll('[data-act="claimAgentCard"]')].find(b => b.dataset.a === weird.id);
+  app.selectedCardId = null; claim.click(); await tick();
+  r.claimWorks = /Tester/.test(app.cards.get(weird.id).customFields.claimedBy) && app.cards.get(weird.id).status === "agent_running";
+  r.claimDidNotAlsoSelect = app.selectedCardId === null;
+  const dt = new DataTransfer(); dt.setData("text/plain", weird.id);
+  const col = document.querySelector('.kanban-col[data-status="needs_review"]');
+  col.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt })); await tick();
+  r.kanbanDropChangesStatus = app.cards.get(weird.id).status === "needs_review";
+  const addBtn = document.querySelector('.kanban-col[data-status="locked"] [data-act="addCard"]');
+  const n = app.cards.size; addBtn.click(); await tick();
+  r.columnAddCardUsesStatus = app.cards.size === n + 1 && app.cards.get(app.selectedCardId).status === "locked";
+  app.setView("timeline"); await tick();
+  [...document.querySelectorAll('.timeline-row')].find(e => e.dataset.a === weird.id).click(); await tick();
+  r.timelineSelect = app.selectedCardId === weird.id;
+  const linkBtn = document.querySelector('#inspector-body [data-act="toggleLinkMode"]'); linkBtn.click(); await tick();
+  r.inspectorLinkButton = app.linkMode && app.linkSourceId === weird.id; app.cancelLinkMode();
+  const vis = document.querySelector('#layers-list input[type=checkbox]'); vis.checked = false; vis.dispatchEvent(new Event("change", { bubbles: true })); await tick();
+  r.layerVisibilityToggle = app.layers[0].visible === false;
+  app.toggleLayerVisible(app.layers[0].groupId, true);
+  app.openModal("groups-modal"); await tick();
+  document.querySelector('#modal-layers-list [data-act="setTargetLayerInModal"]').click(); await tick();
+  r.groupsSetTarget = app.activeWriteLayerId === app.layers[0].groupId; app.closeModal("groups-modal");
+  app.selectCard(weird.id); await tick();
+  document.querySelector('#inspector-body [data-act="deleteCard"]').click(); await tick();
+  r.deleteCardButton = app.cards.get(weird.id).deleted === true;
+  app.setView("canvas"); await tick();
+  r.canvasRenders = document.querySelectorAll("#cards-layer .card").length > 0 && document.querySelectorAll("#edges-svg .edge-group").length >= 0;
+  await app.openFileViewer({ blob: new Blob([new Uint8Array([137,80,78,71])], { type: "image/png" }), name: "pic.png", mime: "image/png" });
+  r.pngViewerOpenTabAllowed = app._viewingFile.canOpenInTab === true;
+  await app.openFileViewer({ blob: new Blob(["<svg xmlns='http://www.w3.org/2000/svg'/>"]), name: "x.svg", mime: "image/svg+xml" });
+  r.svgViewerOpenTabBlocked = app._viewingFile.canOpenInTab === false;
+  return r;
+})()`);
+console.log(JSON.stringify(R, null, 2));
+verdict(R, [["all 14 UI functions work", () => Object.keys(R).length === 14 && allTrue(R)]]);
+ws.close(); chrome.kill("SIGKILL"); await sleep(300); fs.rmSync(profile, { recursive: true, force: true });

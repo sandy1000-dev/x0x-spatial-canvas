@@ -170,7 +170,11 @@ if [ "$PREJOIN" -eq 1 ]; then
 fi
 
 # Start local static server + Autonomi/staging bridge on 127.0.0.1
-SERVER_FLAGS=(--port "$HTTP_PORT")
+# The server hands each canvas its daemon's token, so the links below carry no token
+# (a token in a link ends up in browser history).
+SERVER_FLAGS=(--port "$HTTP_PORT"
+  --daemon "alice=127.0.0.1:$ALICE_API_PORT,$WORK_DIR/alice/data/api-token"
+  --daemon "bob=127.0.0.1:$BOB_API_PORT,$WORK_DIR/bob/data/api-token")
 if [ -z "${SECRET_KEY:-}" ]; then
   SERVER_FLAGS+=(--simulate-autonomi)
 fi
@@ -178,8 +182,8 @@ node "$ROOT_DIR/scripts/dev-server.js" "${SERVER_FLAGS[@]}" > "$WORK_DIR/server.
 PIDS+=($!)
 sleep 0.5
 
-ALICE_URL="http://127.0.0.1:$HTTP_PORT/canvas.html?api=127.0.0.1:$ALICE_API_PORT&token=$ALICE_TOKEN&name=Alice$GROUP_PARAM"
-BOB_URL="http://127.0.0.1:$HTTP_PORT/canvas.html?api=127.0.0.1:$BOB_API_PORT&token=$BOB_TOKEN&name=Bob$GROUP_PARAM"
+ALICE_URL="http://127.0.0.1:$HTTP_PORT/canvas.html?daemon=alice&name=Alice$GROUP_PARAM"
+BOB_URL="http://127.0.0.1:$HTTP_PORT/canvas.html?daemon=bob&name=Bob$GROUP_PARAM"
 
 cat <<EOF
 

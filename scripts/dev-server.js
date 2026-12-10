@@ -8,8 +8,17 @@
  *   - POST /api/autonomi/cost   (runs `ant file cost --json`)
  *   - POST /api/autonomi/upload (runs `ant file upload --public --json` using SECRET_KEY env)
  *
+ *   - GET  /api/daemon?name=  (hands this server's own canvas page the x0xd API token, so
+ *                               links never need to carry it; see "Connecting to x0xd" below)
+ *
  * Usage:
  *   node scripts/dev-server.js [--port 8787] [--simulate-autonomi] [--allow-origin http://host:port]
+ *                              [--daemon name=host:port,/path/to/api-token ...]
+ *
+ * Connecting to x0xd: a link with ?token= puts the daemon's API token in browser history (and
+ * anywhere the address bar is shown or logged). Instead, this server reads the token file itself
+ * and gives it only to its own page: open canvas.html?daemon=<name>. Each --daemon names one;
+ * without any, "default" is this machine's own x0xd (its api.port and api-token files), if present.
  *
  * Security model: the /api/* endpoints can spend Autonomi wallet funds (SECRET_KEY) and read
  * received P2P files, so they only answer this server's own origin (the page it serves).
@@ -40,6 +49,7 @@ const antBin = process.env.ANT_BIN || "ant";
 const evmNetwork = process.env.ANT_EVM_NETWORK || "";
 
 const extraAllowedOrigins = new Set();
+const daemons = new Map(); // name -> { api, tokenFile } (api null = read the default daemon's api.port)
 
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === "--port") port = Number(process.argv[++i]) || 8787;
@@ -48,7 +58,35 @@ for (let i = 2; i < process.argv.length; i++) {
     const o = String(process.argv[++i] || "").replace(/\/+$/, "");
     if (/^https?:\/\/[^/]+$/.test(o)) extraAllowedOrigins.add(o);
     else { console.error(`[dev-server] Ignoring invalid --allow-origin "${o}" (expected http(s)://host:port)`); }
+  } else if (process.argv[i] === "--daemon") {
+    const spec = String(process.argv[++i] || "");
+    const m = /^([A-Za-z0-9_-]{1,32})=([A-Za-z0-9.:[\]-]+),(.+)$/.exec(spec);
+    if (m) daemons.set(m[1], { api: m[2], tokenFile: path.resolve(m[3]) });
+    else console.error(`[dev-server] Ignoring invalid --daemon "${spec.replace(/,.*/, ",…")}" (expected name=host:port,/path/to/api-token)`);
   }
+}
+
+function defaultX0xDataDir() {
+  return process.platform === "darwin"
+    ? path.join(os.homedir(), "Library", "Application Support", "x0x")
+    : path.join(os.homedir(), ".local", "share", "x0x");
+}
+if (!daemons.size && fs.existsSync(path.join(defaultX0xDataDir(), "api-token"))) {
+  daemons.set("default", { api: null, tokenFile: path.join(defaultX0xDataDir(), "api-token") });
+}
+
+/** The API address and token of a named daemon, read fresh (tokens survive restarts, ports may not). */
+function daemonConnection(name) {
+  const d = daemons.get(name);
+  if (!d) return null;
+  let api = d.api;
+  if (!api) {
+    try { api = fs.readFileSync(path.join(defaultX0xDataDir(), "api.port"), "utf8").trim(); } catch { api = "127.0.0.1:12700"; }
+  }
+  let token = "";
+  try { token = fs.readFileSync(d.tokenFile, "utf8").trim(); } catch {}
+  if (!token) return null;
+  return { name, api: /^https?:\/\//.test(api) ? api : `http://${api}`, token };
 }
 
 const ALLOWED_HOSTS = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
@@ -245,6 +283,21 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method === "GET" && url.pathname === "/api/daemon") {
+      // The token is for this server's own page only: never for --allow-origin pages, which
+      // may use the file bridge but are not trusted with the daemon itself.
+      if (req.headers.origin !== undefined && !SELF_ORIGINS.has(req.headers.origin)) {
+        return sendJSON(res, 403, { error: "Only this server's own canvas page may ask for a daemon token" });
+      }
+      const name = url.searchParams.get("name") || "default";
+      const conn = daemonConnection(name);
+      if (!conn) {
+        return sendJSON(res, 404, { error: `No daemon "${name.slice(0, 32)}" here`, daemons: Array.from(daemons.keys()) });
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...corsHeaders(req) });
+      return res.end(JSON.stringify(conn));
+    }
+
     if (req.method === "GET" && url.pathname === "/api/transfer-file") {
       const reqPath = url.searchParams.get("path");
       const reqSha = url.searchParams.get("sha256");
@@ -364,5 +417,8 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(port, "127.0.0.1", () => {
   console.log(`[dev-server] Serving canvas.html at http://127.0.0.1:${port}/canvas.html`);
+  for (const name of daemons.keys()) {
+    console.log(`[dev-server] Daemon "${name}": open http://127.0.0.1:${port}/canvas.html${name === "default" ? "" : `?daemon=${name}`}`);
+  }
   console.log(`[dev-server] Autonomi mode: ${simulateAutonomi ? "SIMULATED (--simulate-autonomi)" : (process.env.SECRET_KEY ? "LIVE WALLET (SECRET_KEY detected)" : "No SECRET_KEY set (quote/staging enabled; pass --simulate-autonomi or set SECRET_KEY for uploads)")}`);
 });

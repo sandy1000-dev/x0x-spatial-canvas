@@ -32,6 +32,7 @@ const TESTS = [
   ["crosslayer-e2e", "No cross-layer takeover, leak or clock freeze", [ROOT], true],
   ["identity-e2e", "Snapshots and archives name nobody", [ROOT], true],
   ["pin-retry-e2e", "Pin requests survive an offline Archivist", [ROOT], true],
+  ["token-url-e2e", "The API token never travels in links", [ROOT], true],
   ["gossip-e2e", "Live messages are encrypted; key rotation", [ROOT], true],
   ["reconnect-e2e", "Recovery from daemon restarts and freezes", [ROOT], true],
 ];

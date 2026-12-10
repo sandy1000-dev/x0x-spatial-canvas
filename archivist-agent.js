@@ -427,7 +427,9 @@ async function main() {
 
   // Autonomi uploads are public and permanent, so a snapshot must not carry restricted layers.
   // Current canvases leave them out; this refuses snapshots from older or modified ones.
-  async function snapshotPrivacyRefusal(buf) {
+  // Current canvases send anonymous snapshots ("layer-1", ...) plus a `layerMap` back to the real
+  // group IDs in the (encrypted) request, so the restricted-marker check still sees the real groups.
+  async function snapshotPrivacyRefusal(buf, layerMap = null) {
     let snap;
     try { snap = JSON.parse(buf.toString("utf8")); } catch { return "snapshot is not valid JSON"; }
     if (!snap || typeof snap !== "object") return "snapshot is not a JSON object";
@@ -438,8 +440,10 @@ async function main() {
     const cards = Array.isArray(snap.cards) ? snap.cards : [];
     const stray = cards.filter(c => !allowed.has(c?.layerId));
     if (stray.length) return `snapshot has ${stray.length} card(s) on layers it does not list`;
-    for (const gid of allowed) {
-      if (await isRestrictedGroup(gid)) return `layer ${String(gid).slice(0, 10)}… is marked restricted in its group store`;
+    const realGroup = id => (layerMap && typeof layerMap === "object" && typeof layerMap[id] === "string" ? layerMap[id] : id);
+    for (const id of allowed) {
+      const gid = realGroup(id);
+      if (await isRestrictedGroup(gid)) return `layer ${String(id).slice(0, 10)}… is marked restricted in its group store`;
     }
     return null;
   }
@@ -502,7 +506,7 @@ async function main() {
     const liveTopic = `x0x.canvas.${req.groupId}.live`;
 
     if (req.isSnapshot) {
-      const refusal = await snapshotPrivacyRefusal(fs.readFileSync(localFile));
+      const refusal = await snapshotPrivacyRefusal(fs.readFileSync(localFile), req.layerMap);
       if (refusal) {
         console.warn(`[archivist] Refused snapshot ${String(req.requestId).slice(0, 40)}: ${refusal}`);
         if (req.inlineBase64) fs.rmSync(localFile, { force: true });

@@ -771,6 +771,10 @@ aside.inspector.open { display: flex; }
           <input type="checkbox" id="snapshot-include-restricted" onchange="app.renderSnapshotScope()">
           Include 🔒 restricted layers in these downloads (only share the file with their members)
         </label>
+        <label class="help-text" style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+          <input type="checkbox" id="snapshot-include-identity">
+          Include names and agent IDs (who made each change); otherwise everyone appears as "Member N"
+        </label>
         <div id="snapshot-scope-local" class="help-text" style="margin-bottom:8px;"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button onclick="app.exportSnapshotJSON()">⬇ Download Snapshot JSON</button>
@@ -1601,6 +1605,64 @@ function newCardId(layerId) {
 function cardCreatedIn(cardId, layerId) {
   const m = CARD_ORIGIN_RE.exec(cardId);
   return m ? m[1] === cardOriginTag(layerId) : null;
+}
+
+/* Archives name nobody by default (#8). Snapshots end up on Autonomi (public and permanent) or are
+ * passed around as files, and they used to carry every member's agent ID and display name (as
+ * authors, in every field's edit clock, on attachments and earlier snapshots), the group ID (which
+ * lets anyone watch the group's gossip for who is active) and x0x transfer IDs. This returns a copy
+ * where each person is "Member N" (the same person keeps the same label throughout), each layer is
+ * "layer-N", each card is "card-N" (new card IDs embed part of the group ID), and transfer IDs are
+ * gone. What people typed into cards is kept as written. `layerMap` maps "layer-N" back to the real
+ * group ID, for the Archivist's checks; it never goes into the snapshot itself. */
+function anonymizeSnapshot(snap) {
+  const s = structuredClone(snap);
+  const nameToAgent = new Map();
+  const pair = (name, agent) => { if (name && agent && !nameToAgent.has(name)) nameToAgent.set(name, agent); };
+  pair(s.exportedBy?.displayName, s.exportedBy?.agentId);
+  for (const c of s.cards || []) pair(c.authorName, c.updatedBy || c.createdBy);
+  const labels = new Map();
+  const label = key => { if (!labels.has(key)) labels.set(key, `Member ${labels.size + 1}`); return labels.get(key); };
+  const byAgent = id => (id ? label("agent:" + id) : id);
+  const byName = n => (n ? (nameToAgent.has(n) ? byAgent(nameToAgent.get(n)) : label("name:" + n)) : n);
+  const renamer = prefix => { const m = new Map(); const f = id => { if (!id) return id; if (!m.has(id)) m.set(id, `${prefix}-${m.size + 1}`); return m.get(id); }; f.map = m; return f; };
+  const layerOf = renamer("layer"), cardOf = renamer("card");
+  const clocks = fc => {
+    if (!fc || typeof fc !== "object") return;
+    for (const k of Object.keys(fc)) if (Array.isArray(fc[k])) fc[k] = [fc[k][0], fc[k][1], byAgent(fc[k][2]) || ""];
+  };
+
+  delete s.exportedBy;
+  s.anonymized = true;
+  for (const l of s.layers || []) l.groupId = layerOf(l.groupId);
+  for (const c of s.cards || []) {
+    const author = byName(c.authorName) || byAgent(c.updatedBy || c.createdBy);
+    c.id = cardOf(c.id);
+    c.layerId = layerOf(c.layerId);
+    c.createdBy = byAgent(c.createdBy);
+    c.updatedBy = byAgent(c.updatedBy);
+    c.authorName = author;
+    clocks(c.fieldClocks);
+    for (const a of c.attachments || []) {
+      if (a.addedBy) a.addedBy = byName(a.addedBy);
+      if (a.removedBy) a.removedBy = byAgent(a.removedBy);
+      if (a.pinnedBy) a.pinnedBy = "Archivist";
+      delete a.transferId;
+    }
+  }
+  for (const e of s.edges || []) {
+    e.layerId = layerOf(e.layerId);
+    e.from = cardOf(e.from);
+    e.to = cardOf(e.to);
+    e.createdBy = byAgent(e.createdBy);
+    e.updatedBy = byAgent(e.updatedBy);
+  }
+  if (s.boardMeta) s.boardMeta.updatedBy = byAgent(s.boardMeta.updatedBy);
+  for (const t of Object.values(s.templates || {})) if (t && t.updatedBy) t.updatedBy = byAgent(t.updatedBy);
+  for (const r of s.snapshots || []) if (r && r.publishedBy) r.publishedBy = "A member";
+  const layerMap = {};
+  for (const [real, pseudo] of layerOf.map) layerMap[pseudo] = real;
+  return { snap: s, layerMap };
 }
 
 /* ============================================================================
@@ -3474,7 +3536,13 @@ const app = {
     return { layers, cards, edges, excludedLayers, excludedCards };
   },
 
-  buildSnapshotPayload({ includeRestricted = false, note = "" } = {}) {
+  /* Anonymous unless includeIdentity is set, which only a local download may do (#8). */
+  buildSnapshotPayload({ includeRestricted = false, note = "", includeIdentity = false } = {}) {
+    const full = this.buildFullSnapshotPayload({ includeRestricted, note });
+    return includeIdentity ? full : anonymizeSnapshot(full).snap;
+  },
+
+  buildFullSnapshotPayload({ includeRestricted = false, note = "" } = {}) {
     const scope = this.snapshotScope(includeRestricted);
     const visibleCards = scope.cards.map(c => ({ ...c, attachments: (c.attachments || []).filter(a => !a.removed) }));
     const visibleEdges = scope.edges;
@@ -3522,10 +3590,12 @@ const app = {
   /* Local downloads: restricted layers only if the user ticked the box. */
   buildLocalSnapshotPayload() {
     const includeRestricted = !!document.getElementById("snapshot-include-restricted")?.checked;
-    const snap = this.buildSnapshotPayload({ includeRestricted });
+    const includeIdentity = !!document.getElementById("snapshot-include-identity")?.checked;
+    const snap = this.buildSnapshotPayload({ includeRestricted, includeIdentity });
     if (includeRestricted && snap.layers.some(l => l.role === "restricted")) {
       this.toast("This download includes restricted (🔒) layers. Share it only with their members.", "warn");
     }
+    if (includeIdentity) this.toast("This download names who made each change (names and agent IDs).", "warn");
     return snap;
   },
 
@@ -3629,7 +3699,9 @@ const app = {
       return;
     }
     const mainLayer = this.layers.find(l => l.role !== "restricted");
-    const snap = this.buildSnapshotPayload();
+    // Anonymous snapshot; the Archivist gets the real group IDs separately (in this encrypted
+    // request, never in the file it publishes) so it can still check each layer's restricted marker.
+    const { snap, layerMap } = anonymizeSnapshot(this.buildFullSnapshotPayload());
     const jsonStr = JSON.stringify(snap);
     const hash = await sha256Hex(new TextEncoder().encode(jsonStr));
     const reqId = uid("snapreq");
@@ -3649,6 +3721,7 @@ const app = {
       cardCount: snap.cards.length,
       edgeCount: snap.edges.length,
       inlineBase64: utf8ToB64(jsonStr),
+      layerMap,
       requesterAgentId: this.agentId,
       requesterName: this.displayName,
       ts: Date.now()

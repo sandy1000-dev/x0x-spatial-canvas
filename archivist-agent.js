@@ -360,7 +360,24 @@ async function main() {
     await gossip.ensure(gid).catch(e => console.warn(`[archivist] Gossip key for ${gid.slice(0, 12)}… unavailable: ${e.message}`));
   }
 
-  const processedRequests = new Set();
+  // requestId -> the last pin_result we sent for it. Canvases send a request again until they hear
+  // an answer, so a repeat gets the current status again instead of a second (paid) upload.
+  // Finished requests are kept on disk, so a restart doesn't upload them twice either.
+  const requestState = new Map();
+  const resultsFile = path.join(args.workDir, `pin-results-${agentId.slice(0, 16)}.json`);
+  try {
+    for (const r of JSON.parse(fs.readFileSync(resultsFile, "utf8"))) if (r?.requestId) requestState.set(r.requestId, r);
+  } catch {}
+  function saveFinishedResults() {
+    const done = Array.from(requestState.values()).filter(r => r.status === "pinned" || r.status === "error").slice(-1000);
+    try { fs.writeFileSync(resultsFile, JSON.stringify(done)); } catch (e) { console.warn(`[archivist] Could not save ${resultsFile}: ${e.message}`); }
+  }
+  async function reply(req, result) {
+    const msg = { kind: "pin_result", requestId: req.requestId, filename: req.filename, ...result, agentId };
+    requestState.set(req.requestId, msg);
+    if (msg.status === "pinned" || msg.status === "error") saveFinishedResults();
+    await client.publish(`x0x.canvas.${req.groupId}.live`, msg).catch(() => {});
+  }
   const pendingTransferPins = new Map(); // transferId -> { req, origin }
   const pinHistory = new Map();          // origin agentId -> [timestamps] for rate limiting
   const memberRefreshAt = new Map();     // groupId -> last on-demand refresh (ms)
@@ -391,10 +408,11 @@ async function main() {
   }
 
   /**
-   * Authorise a #pin-request before any work is done. `origin` is the publisher agent ID that
+   * Authorise the sender of a #pin-request before any work is done. `origin` is the publisher agent ID that
    * x0xd reports on the gossip frame; fields inside the request (requesterAgentId, groupId, ...)
    * are claims by the sender and are only accepted when they agree with the verified facts.
-   * Returns an error string to refuse, or null to accept.
+   * Returns an error string to refuse, or null to accept. A refusal here gets no answer: the
+   * sender is not (verifiably) a member, so it should learn nothing.
    */
   async function authorisePinRequest(req, origin, topic) {
     if (!origin) return "gossip frame carried no verified origin";
@@ -405,6 +423,14 @@ async function main() {
       return `requesterAgentId ${String(req.requesterAgentId).slice(0, 10)}… does not match verified origin ${origin.slice(0, 10)}…`;
     }
     if (!(await isActiveMember(req.groupId, origin))) return `origin ${origin.slice(0, 10)}… is not an active member of the group`;
+    return null;
+  }
+
+  /**
+   * Checks on a request from a verified member. Unlike the checks above, the requester is told
+   * why (so the canvas can show it instead of waiting). Returns an error string, or null.
+   */
+  function pinRequestLimits(req, origin) {
     const declared = Number(req.size);
     if (Number.isFinite(declared) && declared > args.maxBytes) return `declared size ${declared} exceeds --max-bytes ${args.maxBytes}`;
     if (req.inlineBase64 && typeof req.inlineBase64 === "string" && req.inlineBase64.length * 0.75 > args.maxBytes + 4) {
@@ -450,16 +476,41 @@ async function main() {
 
   async function processPinRequest(req, origin, { resumed = false } = {}) {
     if (!req || req.tag !== "#pin-request" || !req.requestId) return;
-    if (!resumed) {
-      // Mark immediately so a duplicate gossip delivery can't start a second (paid) upload.
-      if (processedRequests.has(req.requestId)) return;
-      processedRequests.add(req.requestId);
-    }
-
     const grp = trackedGroups.get(req.groupId);
     if (!grp) return;
+    if (!resumed) {
+      // Mark immediately (the ack is the mark) so a repeat can't start a second (paid) upload.
+      if (requestState.has(req.requestId)) return;
+      await reply(req, { status: "received" });
+    }
+    try {
+      await pinRequestJob(req, origin, grp);
+    } catch (err) {
+      console.error(`[archivist] Failed to pin ${req.filename}: ${err.message}`);
+      await reply(req, { status: "error", error: err.message });
+    }
+  }
 
+  // Is this attachment already pinned with these exact bytes? Then there is nothing to upload.
+  async function existingPin(grp, req) {
+    if (!req.cardId || !req.attachmentId || !req.sha256) return null;
+    try {
+      const got = await client.storeGet(grp.storeId, `card:${req.cardId}`);
+      const card = JSON.parse(Buffer.from(got.value, "base64").toString("utf8"));
+      const att = (card.attachments || []).find(a => a.id === req.attachmentId && !a.removed);
+      return att?.dataMap && String(att.sha256 || "").toLowerCase() === String(req.sha256).toLowerCase() ? att.dataMap : null;
+    } catch { return null; }
+  }
+
+  async function pinRequestJob(req, origin, grp) {
     console.log(`[archivist] Received #pin-request ${req.requestId} for "${req.filename}" from ${req.requesterName || "?"} (${origin.slice(0, 10)}…)`);
+
+    const already = !req.isSnapshot && await existingPin(grp, req);
+    if (already) {
+      console.log(`[archivist] "${req.filename}" is already pinned (${already}); not uploading again`);
+      await reply(req, { status: "pinned", cardId: req.cardId, attachmentId: req.attachmentId, dataMap: already });
+      return;
+    }
 
     // Resolve file bytes either from inlineBase64 or completed P2P file transfer
     let localFile = null;
@@ -510,23 +561,14 @@ async function main() {
       if (refusal) {
         console.warn(`[archivist] Refused snapshot ${String(req.requestId).slice(0, 40)}: ${refusal}`);
         if (req.inlineBase64) fs.rmSync(localFile, { force: true });
-        await client.publish(liveTopic, {
-          kind: "pin_result", requestId: req.requestId, status: "error", filename: req.filename,
-          error: `Refused: ${refusal}`, agentId
-        }).catch(() => {});
+        await reply(req, { status: "error", error: `Refused: ${refusal}` });
         return;
       }
     }
 
-    await client.publish(liveTopic, {
-      kind: "pin_result",
-      requestId: req.requestId,
-      status: "uploading",
-      filename: req.filename,
-      agentId
-    }).catch(() => {});
+    await reply(req, { status: "uploading" });
 
-    try {
+    {
       const uploaded = await uploadToAutonomi(localFile, {
         antBin: args.antBin,
         evmNetwork: args.evmNetwork,
@@ -549,10 +591,7 @@ async function main() {
         };
         await client.storePut(grp.storeId, `snapshot:${snapId}`, rec);
         await client.publish(liveTopic, { kind: "sync_hint", agentId, key: `snapshot:${snapId}` });
-        await client.publish(liveTopic, {
-          kind: "pin_result", requestId: req.requestId, status: "pinned",
-          snapshotId: snapId, filename: req.filename, dataMap: uploaded.dataMap, agentId
-        });
+        await reply(req, { status: "pinned", snapshotId: snapId, dataMap: uploaded.dataMap });
       } else if (req.cardId && req.attachmentId) {
         const key = `card:${req.cardId}`;
         const pinnedAt = Date.now();
@@ -582,21 +621,10 @@ async function main() {
           if (hasPin(check)) break;
           console.warn(`[archivist] Pin for ${req.attachmentId} was overwritten by a concurrent write — re-applying (attempt ${attempt})`);
         }
-        await client.publish(liveTopic, {
-          kind: "pin_result", requestId: req.requestId, status: "pinned",
-          cardId: req.cardId, attachmentId: req.attachmentId, filename: req.filename, dataMap: uploaded.dataMap, agentId
-        });
+        await reply(req, { status: "pinned", cardId: req.cardId, attachmentId: req.attachmentId, dataMap: uploaded.dataMap });
+      } else {
+        throw new Error("Pin request names neither a snapshot nor a card attachment");
       }
-    } catch (err) {
-      console.error(`[archivist] Failed to pin ${req.filename}: ${err.message}`);
-      await client.publish(liveTopic, {
-        kind: "pin_result",
-        requestId: req.requestId,
-        status: "error",
-        filename: req.filename,
-        error: err.message,
-        agentId
-      }).catch(() => {});
     }
   }
 
@@ -658,6 +686,19 @@ async function main() {
           const refusal = await authorisePinRequest(payload, origin, topic);
           if (refusal) {
             console.warn(`[archivist] Refused #pin-request ${String(payload.requestId || "?").slice(0, 40)}: ${refusal}`);
+            return;
+          }
+          if (!payload.requestId || typeof payload.requestId !== "string") return;
+          // A request we already know (the canvas didn't hear us): answer with where it stands.
+          const known = requestState.get(payload.requestId);
+          if (known) {
+            await client.publish(`x0x.canvas.${payload.groupId}.live`, known).catch(() => {});
+            return;
+          }
+          const limit = pinRequestLimits(payload, origin);
+          if (limit) {
+            console.warn(`[archivist] Refused #pin-request ${payload.requestId.slice(0, 40)}: ${limit}`);
+            await reply(payload, { status: "error", error: `Refused: ${limit}` });
             return;
           }
           await processPinRequest(payload, origin);

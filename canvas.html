@@ -273,6 +273,7 @@ aside.tool-rail {
 }
 .att-mini.pinned { border-color: rgba(16,185,129,0.5); color: #6ee7b7; background: rgba(16,185,129,0.1); }
 .att-mini.pending { border-color: rgba(245,158,11,0.5); color: #fde68a; background: rgba(245,158,11,0.1); }
+.att-mini.failed { border-color: rgba(239,68,68,0.5); color: #fca5a5; background: rgba(239,68,68,0.1); }
 .card-footer {
   display: flex; align-items: center; justify-content: space-between;
   padding: 5px 10px; background: rgba(0,0,0,0.2); border-top: 1px solid rgba(255,255,255,0.05);
@@ -1527,6 +1528,16 @@ function mergeGenericCRDT(local, remote) {
   return { merged: structuredClone(local), changed: false };
 }
 
+/* Pin requests travel by gossip, which nobody stores: a request sent while no Archivist is listening
+ * is simply gone. So each request we send stays in an outbox (kept in localStorage, per agent) until
+ * the Archivist answers it, and is sent again with the same requestId whenever an Archivist comes
+ * online, and every PIN_RESEND_MS while one is online but has not answered. The Archivist answers
+ * a repeat with the request's current status instead of starting a second upload. */
+const PIN_RESEND_MS = 30 * 1000;             // unanswered request, Archivist online: send again this often
+const PIN_MAX_SENDS = 6;                     // unanswered sends to an online Archivist before giving up
+const PIN_RESULT_TIMEOUT_MS = 20 * 60 * 1000; // accepted by the Archivist, but no result for this long
+const PIN_OUTBOX_KEY = "x0x_canvas_pin_outbox:";
+
 /* Clock sanity. A member could otherwise stamp a record with a huge clock (e.g. 1e300) that no later
  * edit can ever beat, and that every peer then adopts as its own clock. Honest Lamport counters are
  * tiny next to a millisecond timestamp, so we only accept clocks up to "now + MAX_CLOCK_LEAD_MS":
@@ -2056,6 +2067,10 @@ const app = {
   _transfersSig: "",
   _viewingFile: null,
   archivistPeer: null,
+  pinOutbox: new Map(),     // requestId -> our pin request until the Archivist answers it (see PIN_RESEND_MS)
+  pinOutboxAgent: null,     // whose outbox is loaded
+  pinErrors: new Map(),     // attachmentId -> why our last pin request failed (this session only)
+  pinTimer: null,
   pendingExifResolver: null,
   activeTemplateTab: "visual",
   modalModeChoice: "live",
@@ -2325,6 +2340,8 @@ const app = {
     }, 4000);
     for (const l of this.layers) this.refreshLayerMembers(l.groupId, true).catch(() => {});
     this.broadcastPresence();
+    this.loadPinOutbox();
+    this.pinTimer = setInterval(() => this.pumpPinOutbox().catch(() => {}), 5000);
   },
 
   /* Live WebSocket status from the CURRENT client only; a replaced client is ignored. */
@@ -2451,7 +2468,8 @@ const app = {
   stopLoops() {
     if (this.syncTimer) clearInterval(this.syncTimer);
     if (this.presenceTimer) clearInterval(this.presenceTimer);
-    this.syncTimer = this.presenceTimer = null;
+    if (this.pinTimer) clearInterval(this.pinTimer);
+    this.syncTimer = this.presenceTimer = this.pinTimer = null;
   },
 
   broadcastPresence() {
@@ -2530,9 +2548,12 @@ const app = {
       if (updated.role === "archivist") {
         // Remember the archivist per group: files are only ever sent to an archivist that is a
         // verified member of the card's own group.
+        const cameOnline = this.archivistByGroup.get(gid)?.agentId !== fromId;
         this.archivistByGroup.set(gid, updated);
         this.archivistPeer = updated;
         document.getElementById("rail-archivist").textContent = `${updated.name} (online)`;
+        // Requests sent while it was away were lost: send them now.
+        if (cameOnline) this.pumpPinOutbox().catch(() => {});
       }
       this.renderPeersStrip();
       this.renderRemoteCursors();
@@ -2541,8 +2562,7 @@ const app = {
       // Immediate reactive pull on CRDT write hint
       this.syncAllLayersFromDaemon().catch(() => {});
     } else if (msg.kind === "pin_result") {
-      this.toast(`Archivist: ${msg.status} ${msg.filename || msg.snapshotId || ""} ${msg.dataMap ? `→ ${shortId(msg.dataMap)}` : msg.error || ""}`, msg.status === "error" ? "err" : "ok");
-      this.syncAllLayersFromDaemon().catch(() => {});
+      this.handlePinResult(gid, fromId, msg);
     }
   },
 
@@ -3465,57 +3485,265 @@ const app = {
     const layer = this.layers.find(l => l.groupId === card?.layerId);
     if (!att || !layer || !this.client) return;
 
-    const cached = await this.ensureAttachmentCached(cardId, attId);
-    let transferId = att.transferId || null;
-
-    // If a verified Archivist is online IN THIS CARD'S GROUP and the local bridge exists, also send
-    // the file directly to it. Never send to an archivist known only from another group.
-    const archivist = this.archivistByGroup.get(layer.groupId);
-    if (archivist && this.isLayerMember(layer.groupId, archivist.agentId) && this.bridgeUrl && cached && this.mode === "live") {
-      try {
-        const sr = await fetch(`${this.bridgeUrl}/api/stage-file`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ filename: att.name, sha256: att.sha256, content_b64: cached.b64 })
-        });
-        const staged = await sr.json();
-        if (sr.ok) {
-          const tx = await this.client.sendFile({
-            agent_id: archivist.agentId, filename: att.name, size: att.size, sha256: att.sha256, path: staged.path
-          });
-          transferId = tx.transfer_id;
-        }
-      } catch {}
+    // One request per attachment: asking again sends the open request again now (same requestId,
+    // so the Archivist can't start a second upload) instead of opening another one.
+    let entry = this.pinRequestFor(cardId, attId);
+    if (!entry) {
+      entry = { requestId: uid("pin"), kind: "attachment", groupId: layer.groupId, cardId, attId, filename: att.name, createdAt: Date.now() };
+      this.pinOutbox.set(entry.requestId, entry);
     }
-
-    // Inline base64 for payloads <= 180KB so even browser-only peers without a local staging bridge can delegate to Archivist!
-    const inlineBase64 = (cached && att.size <= 180 * 1024) ? cached.b64 : undefined;
-
-    await this.sendGossip(layer.groupId, "pin", {
-      tag: "#pin-request",
-      kind: "pin_request",
-      requestId: uid("pin"),
-      groupId: layer.groupId,
-      storeId: layer.storeId,
-      cardId: card.id,
-      attachmentId: att.id,
-      filename: att.name,
-      size: att.size,
-      sha256: att.sha256,
-      mime: att.mime,
-      transferId,
-      inlineBase64,
-      requesterAgentId: this.agentId,
-      requesterName: this.displayName,
-      ts: Date.now()
-    });
+    Object.assign(entry, { state: "waiting", sends: 0, lastSentAt: 0, ackAt: 0 });
+    this.pinErrors.delete(attId);
 
     att.pinStatus = "pending";
-    att.transferId = transferId;
     att.updatedAt = Date.now();
     this.updateCardFields(cardId, { attachments: [...card.attachments] });
-    if (!silent) this.toast(`Broadcast #pin-request for "${att.name}" to group Archivist!`, "ok");
+    await this.sendPinRequest(entry);
+    this.savePinOutbox();
+    if (!this.pinOutbox.has(entry.requestId)) { if (this.selectedCardId === cardId) this.renderInspector(); return; } // failed, and said why
+    if (!silent) {
+      this.toast(entry.state === "sent"
+        ? `Sent #pin-request for "${att.name}" to the group Archivist.`
+        : `No Archivist is online for this layer yet: "${att.name}" will be sent when one comes online.`, entry.state === "sent" ? "ok" : "warn");
+    }
     if (this.selectedCardId === cardId) this.renderInspector();
+  },
+
+  /* ---------- PIN REQUEST OUTBOX (see PIN_RESEND_MS) ---------- */
+  pinRequestFor(cardId, attId) {
+    for (const e of this.pinOutbox.values()) if (e.kind === "attachment" && e.cardId === cardId && e.attId === attId) return e;
+    return null;
+  },
+
+  /* The archivist we may send this layer's files to: a verified member announcing that role. */
+  archivistFor(groupId) {
+    const a = this.archivistByGroup.get(groupId);
+    return a && this.isLayerMember(groupId, a.agentId) ? a : null;
+  },
+
+  loadPinOutbox() {
+    if (this.pinOutboxAgent !== this.agentId) { this.pinOutbox.clear(); this.pinOutboxAgent = this.agentId; }
+    if (this.mode !== "live") return;
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem(PIN_OUTBOX_KEY + this.agentId) || "[]"); } catch {}
+    for (const e of Array.isArray(saved) ? saved : []) {
+      if (!e || e.kind !== "attachment" || typeof e.requestId !== "string" || this.pinOutbox.has(e.requestId)) continue;
+      // After a reload we can't know whether replies were missed: ask again once an Archivist is online.
+      this.pinOutbox.set(e.requestId, { ...e, state: "waiting", sends: 0, lastSentAt: 0, ackAt: 0 });
+    }
+  },
+
+  // Only attachment requests are kept across reloads; a snapshot request is retried while the page is open.
+  savePinOutbox() {
+    if (this.mode !== "live" || !this.agentId) return;
+    const keep = Array.from(this.pinOutbox.values()).filter(e => e.kind === "attachment")
+      .map(({ requestId, kind, groupId, cardId, attId, filename, createdAt, transferId, transferTo }) => ({ requestId, kind, groupId, cardId, attId, filename, createdAt, transferId, transferTo }));
+    try {
+      if (keep.length) localStorage.setItem(PIN_OUTBOX_KEY + this.agentId, JSON.stringify(keep));
+      else localStorage.removeItem(PIN_OUTBOX_KEY + this.agentId);
+    } catch {}
+  },
+
+  async sendPinRequest(entry) {
+    const layer = this.layers.find(l => l.groupId === entry.groupId);
+    if (!layer || !this.client) return;
+    const archivist = this.archivistFor(layer.groupId);
+    let msg;
+    if (entry.kind === "snapshot") {
+      msg = entry.message;
+    } else {
+      const card = this.cards.get(entry.cardId);
+      const att = card?.attachments?.find(a => a.id === entry.attId && !a.removed);
+      if (!att) return;
+      const cached = await this.ensureAttachmentCached(entry.cardId, entry.attId);
+      // With the local bridge, also send the file itself straight to the Archivist (once per
+      // Archivist). Never to an archivist known only from another group.
+      if (archivist && this.bridgeUrl && cached && this.mode === "live" && entry.transferTo !== archivist.agentId) {
+        try {
+          const sr = await fetch(`${this.bridgeUrl}/api/stage-file`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: att.name, sha256: att.sha256, content_b64: cached.b64 })
+          });
+          const staged = await sr.json();
+          if (sr.ok) {
+            const tx = await this.client.sendFile({
+              agent_id: archivist.agentId, filename: att.name, size: att.size, sha256: att.sha256, path: staged.path
+            });
+            if (tx?.transfer_id) { entry.transferId = tx.transfer_id; entry.transferTo = archivist.agentId; }
+          }
+        } catch {}
+      }
+      const transferId = entry.transferId || att.transferId || null;
+      const inlineBase64 = (cached && att.size <= 180 * 1024) ? cached.b64 : undefined;
+      if (!inlineBase64 && !transferId) {
+        // The Archivist could not get the bytes from this request. Without a known Archivist, wait
+        // for one (the file is sent to it directly then); with one, it will never work: say why.
+        if (archivist) {
+          this.failPinRequest(entry, !cached
+            ? "the file's bytes are not on this machine (re-drop the file on this card)"
+            : "files over 180 KB need the local bridge (scripts/dev-server.js) to reach the Archivist");
+        }
+        return;
+      }
+      if (transferId !== (att.transferId || null)) {
+        att.transferId = transferId;
+        att.updatedAt = Date.now();
+        this.updateCardFields(entry.cardId, { attachments: [...card.attachments] });
+      }
+      msg = {
+        tag: "#pin-request",
+        kind: "pin_request",
+        requestId: entry.requestId,
+        groupId: layer.groupId,
+        storeId: layer.storeId,
+        cardId: card.id,
+        attachmentId: att.id,
+        filename: att.name,
+        size: att.size,
+        sha256: att.sha256,
+        mime: att.mime,
+        transferId,
+        // Inline base64 for payloads <= 180KB, so browser-only peers without a staging bridge can delegate too.
+        inlineBase64,
+        requesterAgentId: this.agentId,
+        requesterName: this.displayName,
+        ts: Date.now()
+      };
+    }
+    try {
+      await this.sendGossip(layer.groupId, "pin", msg);
+    } catch { return; } // connection down: the outbox tries again later
+    entry.lastSentAt = Date.now();
+    if (archivist) {
+      // Only sends an online Archivist could have heard count towards giving up.
+      entry.sends = (entry.sends || 0) + 1;
+      if (entry.state === "waiting") entry.state = "sent";
+    }
+  },
+
+  /* Send what needs sending, and give up on requests the Archivist never answered. */
+  async pumpPinOutbox() {
+    if (this._pinPumping || !this.client || this.simulateOffline || this.mode !== "live") return;
+    this._pinPumping = true;
+    let changed = false;
+    try {
+      const now = Date.now();
+      for (const entry of Array.from(this.pinOutbox.values())) {
+        if (!this.pinOutbox.has(entry.requestId)) continue;
+        if (!this.layers.some(l => l.groupId === entry.groupId)) { this.pinOutbox.delete(entry.requestId); changed = true; continue; }
+        if (entry.kind === "attachment") {
+          const card = this.cards.get(entry.cardId);
+          const att = card?.attachments?.find(a => a.id === entry.attId);
+          if (!card || card.deleted || !att || att.removed) { this.pinOutbox.delete(entry.requestId); changed = true; continue; }
+          // Already pinned (we missed the reply, or someone else pinned it): done.
+          if (att.dataMap) { this.pinOutbox.delete(entry.requestId); changed = true; continue; }
+        }
+        const archivist = this.archivistFor(entry.groupId);
+        if (entry.state === "received" || entry.state === "uploading") {
+          if (!archivist) {
+            // It went away mid-job (perhaps restarted and forgot it): ask again when it is back.
+            entry.state = "waiting"; entry.sends = 0; changed = true;
+          } else if (now - entry.ackAt > PIN_RESULT_TIMEOUT_MS) {
+            this.failPinRequest(entry, `no result from the Archivist after ${Math.round(PIN_RESULT_TIMEOUT_MS / 60000)} minutes`);
+            changed = true;
+          }
+          continue;
+        }
+        if (!archivist) { if (entry.state !== "waiting") { entry.state = "waiting"; changed = true; } continue; }
+        if (entry.state === "sent" && now - entry.lastSentAt < PIN_RESEND_MS) continue;
+        if ((entry.sends || 0) >= PIN_MAX_SENDS) {
+          this.failPinRequest(entry, `the Archivist didn't answer ${PIN_MAX_SENDS} requests`);
+          changed = true;
+          continue;
+        }
+        const before = entry.state;
+        await this.sendPinRequest(entry);
+        if (entry.state !== before) changed = true;
+      }
+    } finally {
+      this._pinPumping = false;
+    }
+    if (changed) this.afterPinOutboxChange();
+  },
+
+  afterPinOutboxChange() {
+    this.savePinOutbox();
+    if (this.selectedCardId) this.renderInspector();
+  },
+
+  /* Our request will not be pinned: say so on the card, so nobody waits on "pending" forever. */
+  failPinRequest(entry, reason) {
+    this.pinOutbox.delete(entry.requestId);
+    const why = String(reason || "unknown error").slice(0, 200);
+    if (entry.kind === "snapshot") {
+      const box = document.getElementById("snapshot-status-box");
+      if (box) { box.style.display = "block"; box.textContent = `Archivist snapshot request failed: ${why}`; }
+      this.toast(`Archivist snapshot request failed: ${why}`, "err");
+      return;
+    }
+    const card = this.cards.get(entry.cardId);
+    const att = card?.attachments?.find(a => a.id === entry.attId && !a.removed);
+    this.pinErrors.set(entry.attId, why);
+    if (att && !att.dataMap) {
+      att.pinStatus = "failed";
+      att.updatedAt = Date.now();
+      this.updateCardFields(entry.cardId, { attachments: [...card.attachments] });
+    }
+    this.toast(`Pin request for "${entry.filename || "file"}" failed: ${why}`, "err");
+  },
+
+  handlePinResult(gid, fromId, msg) {
+    const entry = typeof msg.requestId === "string" ? this.pinOutbox.get(msg.requestId) : null;
+    const label = String(msg.filename || msg.snapshotId || "").slice(0, 80);
+    if (!entry || entry.groupId !== gid) {
+      // Someone else's request: only the outcome is news.
+      if (msg.status === "pinned" || msg.status === "error") {
+        this.toast(`Archivist: ${msg.status} ${label} ${msg.dataMap ? `→ ${shortId(msg.dataMap)}` : String(msg.error || "").slice(0, 120)}`, msg.status === "error" ? "err" : "ok");
+      }
+      if (msg.status === "pinned") this.syncAllLayersFromDaemon().catch(() => {});
+      return;
+    }
+    // Answers about our request count only from a member announcing the archivist role.
+    if (this.remotePeers.get(fromId)?.role !== "archivist") return;
+    if (msg.status === "received" || msg.status === "uploading") {
+      const was = entry.state;
+      entry.state = msg.status;
+      entry.ackAt = Date.now();
+      if (msg.status === "uploading" && was !== "uploading") this.toast(`Archivist is uploading ${label}…`, "ok");
+      this.afterPinOutboxChange();
+    } else if (msg.status === "pinned") {
+      this.pinOutbox.delete(entry.requestId);
+      this.pinErrors.delete(entry.attId);
+      if (entry.kind === "snapshot") {
+        const box = document.getElementById("snapshot-status-box");
+        if (box) { box.style.display = "block"; box.textContent = `Archivist pinned the snapshot to Autonomi.\nData Map: ${String(msg.dataMap || "")}`; }
+      }
+      this.toast(`Archivist: pinned ${label} ${msg.dataMap ? `→ ${shortId(msg.dataMap)}` : ""}`, "ok");
+      this.afterPinOutboxChange();
+      this.syncAllLayersFromDaemon().catch(() => {});
+    } else if (msg.status === "error") {
+      this.failPinRequest(entry, msg.error);
+      this.afterPinOutboxChange();
+    }
+  },
+
+  /* What the inspector says about an attachment that has no Data Map yet. */
+  pinStatusText(cardId, a) {
+    const e = this.pinRequestFor(cardId, a.id);
+    if (e) {
+      return {
+        waiting: "pending: waiting for an Archivist to come online",
+        sent: "pending: sent to the Archivist, waiting for its answer",
+        received: "pending: the Archivist has the request",
+        uploading: "pending: the Archivist is uploading"
+      }[e.state] || "pending";
+    }
+    if (a.pinStatus === "failed") {
+      const why = this.pinErrors.get(a.id);
+      return `failed${why ? `: ${why}` : ""}. Click #pin-request to try again`;
+    }
+    return a.pinStatus || "local";
   },
 
   /* ---------- SNAPSHOT & AUTONOMI EXPORT ---------- */
@@ -3705,8 +3933,7 @@ const app = {
     const jsonStr = JSON.stringify(snap);
     const hash = await sha256Hex(new TextEncoder().encode(jsonStr));
     const reqId = uid("snapreq");
-
-    await this.sendGossip(mainLayer.groupId, "pin", {
+    const message = {
       tag: "#pin-request",
       kind: "pin_request",
       isSnapshot: true,
@@ -3725,9 +3952,15 @@ const app = {
       requesterAgentId: this.agentId,
       requesterName: this.displayName,
       ts: Date.now()
-    });
-    box.textContent = `Sent #pin-request (${reqId}) on topic x0x.canvas.${mainLayer.groupId}.pin.\nWaiting for Archivist node to upload to Autonomi and write the Data Map back to the CRDT...`;
-    this.toast("Delegated snapshot pinning to Archivist node!", "ok");
+    };
+    // Kept in the outbox (this page only) and sent again until the Archivist answers.
+    const entry = { requestId: reqId, kind: "snapshot", groupId: mainLayer.groupId, filename: message.filename, message, createdAt: Date.now(), state: "waiting", sends: 0, lastSentAt: 0, ackAt: 0 };
+    this.pinOutbox.set(reqId, entry);
+    await this.sendPinRequest(entry);
+    box.textContent = entry.state === "sent"
+      ? `Sent #pin-request (${reqId}).\nWaiting for the Archivist to upload the snapshot to Autonomi and record its Data Map...`
+      : `No Archivist is online for this layer yet. The request (${reqId}) will be sent when one comes online, as long as this page stays open.`;
+    this.toast(entry.state === "sent" ? "Delegated snapshot pinning to the Archivist." : "Snapshot request queued until an Archivist comes online.", entry.state === "sent" ? "ok" : "warn");
   },
 
   /* ---------- USE-CASE TEMPLATE SWITCHER & CUSTOM BUILDER ---------- */
@@ -4338,7 +4571,7 @@ const app = {
       const tagChips = (card.tags || []).map(t => `<span class="tag-chip">#${escHtml(t)}</span>`).join("");
 
       const attChips = (card.attachments || []).filter(a => !a.removed).map(a => {
-        const cls = a.pinStatus === "pinned" || a.pinStatus === "simulated" ? "pinned" : a.pinStatus === "pending" ? "pending" : "";
+        const cls = a.pinStatus === "pinned" || a.pinStatus === "simulated" ? "pinned" : a.pinStatus === "pending" ? "pending" : a.pinStatus === "failed" ? "failed" : "";
         const icon = a.dataMap ? "🌐" : a.pinStatus === "queued-offline" ? "📷" : "📎";
         return `<span class="att-mini ${cls}" title="${escHtml(a.dataMap || a.sha256 || a.name)}">${icon} ${escHtml(String(a.name ?? "").slice(0, 16))}${a.dataMap ? " ✓ANT" : ""}</span>`;
       }).join("");
@@ -4735,7 +4968,7 @@ const app = {
               <div style="font-size:10.5px;color:var(--text-3);font-family:var(--mono);">
                 sha256: ${escHtml((a.sha256 || "").slice(0, 18))}… ${a.exifStripped ? "· 🛡 EXIF stripped" : ""}
               </div>
-              ${a.dataMap ? `<div class="mono-box">${escHtml(a.dataMap)}</div>` : `<div style="font-size:11px;color:var(--text-2);">Status: <strong>${escHtml(isCompleteLocal ? "received via P2P" : isIncomingPending ? "incoming P2P (pending accept)" : (a.pinStatus || "local"))}</strong></div>`}
+              ${a.dataMap ? `<div class="mono-box">${escHtml(a.dataMap)}</div>` : `<div style="font-size:11px;color:var(--text-2);">Status: <strong>${escHtml(isCompleteLocal ? "received via P2P" : isIncomingPending ? "incoming P2P (pending accept)" : this.pinStatusText(card.id, a))}</strong></div>`}
               <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;">
                 ${isIncomingPending ? `<button class="sm success" ${uiAct("acceptIncomingTransfer", matchTx.transfer_id || matchTx.id)}>📥 Accept P2P File</button>` : ""}
                 <button class="sm primary" ${uiAct("viewAttachment", card.id, a.id)}>👁 View</button>

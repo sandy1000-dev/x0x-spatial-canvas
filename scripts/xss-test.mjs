@@ -68,7 +68,7 @@ const results = await evalJs(`(async () => {
   app.applyRemoteKV(L, "card:evil", {
     id: P(3), layerId: L, type: P(1), status: P(2), title: "Evil", body: "body $' $& </script><script>window.__pwned=['archive']</script> <!--<script>",
     x: '0" onmouseover="x" data-z="', y: 10, w: 280, h: 200, color: "red;background:url(https://evil.example/c)",
-    tags: [IMG(4)], lamport: IMG(5), customFields: {}, deleted: false, fieldClocks: fc,
+    tags: [IMG(4)], lamport: 1e6, authorName: IMG(5), customFields: {}, deleted: false, fieldClocks: fc,
     attachments: [{ id: P(6), name: "evil.pdf", mime: "text/html", size: IMG(7), sha256: "ab" }],
     updatedAt: Date.now(), updatedBy: "attacker"
   });

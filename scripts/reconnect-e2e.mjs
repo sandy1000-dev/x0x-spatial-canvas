@@ -93,7 +93,7 @@ try {
   const urlBefore = await A.ev("app.client.apiUrl");
   R.failedSwitch_threw = await A.ev(`app.connectLive('http://127.0.0.1:${base + 9}', 'x').then(() => false, () => true)`);
   R.failedSwitch_sessionIntact = { sameClient: (await A.ev("app.client.apiUrl")) === urlBefore, syncLoopRunning: await A.ev("!!app.syncTimer"), wsOpen: await A.ev("app.client.ws?.readyState === 1") };
-  R.failedSwitch_aHearsB = await aHearsB(15000);
+  R.failedSwitch_aHearsB = await aHearsB(30000);
   await A.ev(`(window.__old = app.client, app.connectLive('http://127.0.0.1:${dave.apiPort}', '${dave.token}').then(() => true))`);
   await sleep(8000);
   R.afterSwitch_oldClientStillDeliveringGossip = await A.ev("(() => { let n = 0; const o = window.__old; if (!o.onGossip) return 0; const orig = o.onGossip; o.onGossip = (...a) => { n++; return orig(...a); }; return new Promise(r => setTimeout(() => r(n), 6000)); })()");

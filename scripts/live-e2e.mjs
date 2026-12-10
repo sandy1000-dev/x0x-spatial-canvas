@@ -134,7 +134,7 @@ try {
   check("9a_afterSyncCycles_visibleInRestricted", await ev(`(() => { const c = app.cards.get('${moveId}'); return !!c && !c.deleted && c.layerId === '${restricted}'; })()`));
   for (const order of ["forward", "reverse"]) {
     check(`9b_fullResync_${order}`, await ev(`(async () => {
-      app.keyHashes.clear(); app.cards.clear();
+      app.keyHashes.clear(); app.cards.clear(); app.cardCopies?.clear(); app.deferredKV?.clear();
       if ('${order}' === 'reverse') app.layers.reverse();
       await app.syncAllLayersFromDaemon();
       if ('${order}' === 'reverse') app.layers.reverse();

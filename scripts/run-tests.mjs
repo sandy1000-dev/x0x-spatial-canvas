@@ -29,6 +29,7 @@ const TESTS = [
   ["live-e2e", "Archivist authorisation, identity spoofing, layer moves", [ROOT], true],
   ["converge-e2e", "Simultaneous edits converge; removals stick", [ROOT], true],
   ["privacy-e2e", "Restricted layers stay out of snapshots", [ROOT], true],
+  ["crosslayer-e2e", "No cross-layer takeover, leak or clock freeze", [ROOT], true],
   ["gossip-e2e", "Live messages are encrypted; key rotation", [ROOT], true],
   ["reconnect-e2e", "Recovery from daemon restarts and freezes", [ROOT], true],
 ];

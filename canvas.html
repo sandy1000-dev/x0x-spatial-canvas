@@ -1523,6 +1523,86 @@ function mergeGenericCRDT(local, remote) {
   return { merged: structuredClone(local), changed: false };
 }
 
+/* Clock sanity. A member could otherwise stamp a record with a huge clock (e.g. 1e300) that no later
+ * edit can ever beat, and that every peer then adopts as its own clock. Honest Lamport counters are
+ * tiny next to a millisecond timestamp, so we only accept clocks up to "now + MAX_CLOCK_LEAD_MS":
+ * a forged clock can then win only against edits made at the same moment, never against a later
+ * one. A record over the limit is held back until real time catches up (so every peer reaches the
+ * same result); a clock that is not a sane number makes the record invalid. */
+const MAX_CLOCK_LEAD_MS = 10 * 60 * 1000;
+const CLOCKED_KEY_RE = /^(meta:board$|meta:template:|card:|edge:|move:)/;
+function recordClockValues(val) {
+  const out = [val.lamport, val.updatedAt];
+  if (Array.isArray(val.clock)) out.push(val.clock[0], val.clock[1]);
+  if (val.fieldClocks && typeof val.fieldClocks === "object") {
+    for (const c of Object.values(val.fieldClocks)) if (Array.isArray(c)) out.push(c[0], c[1]);
+  }
+  if (Array.isArray(val.attachments)) for (const a of val.attachments) if (a && typeof a === "object") out.push(a.updatedAt);
+  return out;
+}
+/** null = fine; "invalid" = reject; a number = hold back until that time (ms). */
+function checkRecordClocks(val, now = Date.now()) {
+  let max = 0;
+  for (const v of recordClockValues(val)) {
+    if (v === undefined || v === null) continue;
+    const n = typeof v === "number" ? v : Number(v);
+    if (!Number.isFinite(n) || n < 0) return "invalid";
+    if (n > max) max = n;
+  }
+  return max > now + MAX_CLOCK_LEAD_MS ? max - MAX_CLOCK_LEAD_MS : null;
+}
+
+/* Which layer a card lives in (#12). Each layer's store may hold its own record of a card with a
+ * given ID: the real one, a content-free tombstone left by a move, a stale copy edited while the
+ * card was being moved — or a forgery by a member of another layer who learned the ID. We keep one
+ * copy per layer (merged only with records from that layer's own store, so content never crosses
+ * layers) and show the copy with the newest layer clock that is ENTITLED to displace every older
+ * live copy. Taking a card out of layer X needs proof from a member of X: the `move:<id>` record a
+ * mover's canvas writes beside the card, whose writer the daemon verifies. Card records themselves
+ * don't count, because canvases write merged cards back and would launder a forgery's authorship. */
+const cardLayerClock = c => c?.fieldClocks?.layerId || cardFallbackClock(c);
+
+/* The content-free tombstone a move leaves in the layer the card left (see makeCardTombstone). */
+const CARD_ERASE_FIELDS = ["type", "title", "body", "status", "checked", "tags", "color", "customFields", "assignee"];
+function isMoveTombstone(v) {
+  if (!v || v.deleted !== true || !v.fieldClocks || !Array.isArray(v.fieldClocks.deleted)) return false;
+  return CARD_MERGE_FIELDS.every(f => f === "deleted" || !v.fieldClocks[f] || !(Number(v.fieldClocks[f][0]) || Number(v.fieldClocks[f][1])));
+}
+/* Wipe every content field (and attachment) older than the tombstone's clock. True if anything went. */
+function eraseBeforeTombstone(card, clk) {
+  if (!card) return false;
+  card.fieldClocks = card.fieldClocks || {};
+  const blank = { type: "", title: "", body: "", status: "", checked: false, tags: [], color: "", customFields: {}, assignee: null };
+  let erased = false;
+  for (const f of CARD_ERASE_FIELDS) {
+    if (compareClock(card.fieldClocks[f] || cardFallbackClock(card), clk) < 0) {
+      if (stableStringify(card[f]) !== stableStringify(blank[f])) erased = true;
+      card[f] = structuredClone(blank[f]);
+      card.fieldClocks[f] = clk;
+    }
+  }
+  const keep = (card.attachments || []).filter(a => num(a.updatedAt) > num(clk[1]));
+  if (keep.length !== (card.attachments || []).length) { card.attachments = keep; erased = true; }
+  return erased;
+}
+
+/* New card IDs name the layer the card was created in ("crd_<16 chars of the group ID>_..."). A copy
+ * of the card held in any other layer then needs a valid move record to count, whatever clock it
+ * carries, so a member of another layer can't take a card over with a forged copy dated either
+ * after OR before the real one. IDs made before this change don't name a layer: for those, the
+ * newest copy must instead prove it may displace each older live copy. */
+const CARD_ORIGIN_RE = /^crd_([0-9a-zA-Z]{16})_/;
+const cardOriginTag = layerId => String(layerId || "").replace(/[^0-9a-zA-Z]/g, "").slice(0, 16);
+function newCardId(layerId) {
+  const tag = cardOriginTag(layerId);
+  return tag.length === 16 ? `crd_${tag}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}` : uid("crd");
+}
+/** true/false: whether the card was created in this layer; null for older IDs that don't say. */
+function cardCreatedIn(cardId, layerId) {
+  const m = CARD_ORIGIN_RE.exec(cardId);
+  return m ? m[1] === cardOriginTag(layerId) : null;
+}
+
 /* ============================================================================
  * 5. TRANSPORT LAYER: LIVE x0xd CLIENT + MOCK BROADCASTCHANNEL DAEMON
  * ==========================================================================*/
@@ -1895,6 +1975,8 @@ const app = {
   edges: new Map(),     // edgeId -> edge
   snapshots: new Map(), // snapId -> snapshot record
   keyHashes: new Map(), // `${storeId}::${key}` -> content_hash / updated_at
+  cardCopies: new Map(), // cardId -> Map(layerId -> { card?, move? }): each layer's own record of a card (#12)
+  deferredKV: new Map(), // `${layerId}::${key}` -> { layerId, key, val, meta, at }: records whose clocks are ahead of real time
   gossipKeys: new Map(), // groupId -> Map(kid -> { kid, gen, raw, cryptoKey })
   dirtyQueue: new Map(),// `${layerId}::${key}` -> { layerId, key, value } (for offline edits!)
 
@@ -2003,6 +2085,8 @@ const app = {
     this.layers = (snap.layers || [{ groupId: "archive-main", name: "Archived Layer", role: "main", visible: true }]).map(l => ({ ...l, visible: true }));
     this.activeWriteLayerId = this.layers[0]?.groupId || "archive-main";
     this.cards.clear();
+    this.cardCopies.clear();
+    this.deferredKV.clear();
     this.edges.clear();
     this.snapshots.clear();
     for (const c of (snap.cards || [])) if (c && c.id) this.cards.set(String(c.id), normalizeCard(c));
@@ -2215,6 +2299,8 @@ const app = {
     const m = await this.client.groupMembers(groupId);
     const set = new Set((m.members || []).filter(x => !x.state || x.state === "active").map(x => x.agent_id));
     this.layerMembers.set(groupId, { set, fetchedAt: Date.now() });
+    // Which card moves count depends on who is a member (#12): re-check cards held in several layers.
+    if ((!prev || prev.size !== set.size || [...set].some(a => !prev.has(a))) && this.resolveAllCards()) this.renderAll();
     // Someone left (or was removed): start a new gossip key generation so they can't read what
     // the group says from now on. Every remaining member may do this; they converge on one key.
     if (prev && set.has(this.agentId) && [...prev].some(a => !set.has(a))) {
@@ -2400,9 +2486,11 @@ const app = {
 
   async syncAllLayersFromDaemon() {
     if (!this.client || this.simulateOffline) return;
-    let anyChanged = false;
+    let anyChanged = this.retryDeferredKV();
     for (const layer of this.layers) {
       if (!layer.storeId) continue;
+      // Member lists decide which card moves count (#12): make sure we have this layer's.
+      if (this.mode === "live" && !this.layerMembers.has(layer.groupId)) await this.refreshLayerMembers(layer.groupId).catch(() => {});
       try {
         const res = await this.client.storeKeys(layer.storeId);
         for (const item of (res.keys || [])) {
@@ -2413,7 +2501,8 @@ const app = {
           if (!got?.value) continue;
           const val = JSON.parse(b64ToUtf8(got.value));
           this.keyHashes.set(cacheKey, sig);
-          if (this.applyRemoteKV(layer.groupId, item.key, val)) anyChanged = true;
+          const writer = got.writer && got.writer.verified === true && typeof got.writer.agent === "string" ? got.writer.agent : null;
+          if (this.applyRemoteKV(layer.groupId, item.key, val, { writer })) anyChanged = true;
         }
       } catch {}
     }
@@ -2437,9 +2526,18 @@ const app = {
     }
   },
 
-  applyRemoteKV(layerId, key, val) {
+  /* Apply one record read from a layer's store. `meta.writer` is the daemon-verified agent that
+   * wrote it (live mode only). Returns true when something visible changed. */
+  applyRemoteKV(layerId, key, val, meta = {}) {
     if (!val || typeof val !== "object") return false;
-    if (val.lamport) this.lamport = Math.max(this.lamport, val.lamport);
+    const dkey = `${layerId}::${key}`;
+    if (CLOCKED_KEY_RE.test(key)) {
+      const chk = checkRecordClocks(val);
+      if (chk === "invalid") { this.deferredKV.delete(dkey); return false; }
+      if (chk !== null) { this.deferredKV.set(dkey, { layerId, key, val, meta, at: chk }); return false; }
+      this.deferredKV.delete(dkey);
+    }
+    if (val.lamport) this.lamport = Math.max(this.lamport, num(val.lamport));
     let changed = false;
 
     if (key === "meta:board") {
@@ -2469,48 +2567,48 @@ const app = {
       const cardId = String(val.id || key.slice(5));
       val.id = cardId;
       normalizeCard(val);
-      val.layerId = val.layerId || layerId;
-      const existing = this.cards.get(cardId);
-
-      // A record from a layer other than the card's current home: it only counts if it is a
-      // NEWER claim that the card lives there (i.e. the card was moved there). Stale copies left
-      // in a layer the card moved out of are ignored; if one is still alive (an old-layer-only
-      // member edited it concurrently with the move), replace it with a content-free tombstone.
-      if (existing && existing.layerId !== layerId) {
-        const rc = val.fieldClocks?.layerId || cardFallbackClock(val);
-        const lc = existing.fieldClocks?.layerId || cardFallbackClock(existing);
-        if (val.deleted || val.layerId !== layerId || compareClock(rc, lc) <= 0) {
-          if (!val.deleted && this.canWriteBack()) {
-            this.queueWriteBack(layerId, key, () => this.makeCardTombstone(cardId, layerId));
-          }
-          document.getElementById("rail-clock").textContent = String(this.lamport);
-          return false;
-        }
-      }
-
-      const r = mergeCardCRDT(existing, val);
-      if (r.changed || !existing) {
-        this.cards.set(cardId, r.merged);
-        changed = true;
-      }
+      // A record in this layer's store only ever describes the card as held in THIS layer. A live
+      // record naming another layer is not a valid claim (our edits would then be written there).
+      if (val.layerId && val.layerId !== layerId && !val.deleted) return false;
+      val.layerId = layerId;
+      const slot = this.cardSlot(cardId, layerId);
+      const r = mergeCardCRDT(slot.card, val);
+      const had = !!slot.card;
+      if (r.changed || !had) { slot.card = r.merged; changed = true; }
+      // A move's tombstone means "this card left this layer": erase whatever this layer's copy still
+      // holds from before the move, so nothing (a forged claim, a write-back) can put the card's
+      // old content back into the layer it was moved out of.
+      if (isMoveTombstone(val) && eraseBeforeTombstone(slot.card, val.fieldClocks.deleted)) changed = true;
       // The x0x store keeps only the LAST write of a key, so a concurrent write by another peer
-      // (or the Archivist) can replace a value that contained our edits. If our merged card holds
-      // anything the stored value lacks, write the merge back so the store converges.
-      const m = this.cards.get(cardId);
-      if (existing && m && m.layerId === layerId && !(m.deleted && val.deleted) &&
-          this.canWriteBack() && cardFingerprint(m) !== cardFingerprint(val)) {
-        this.queueWriteBack(layerId, key, () => this.cards.get(cardId));
+      // (or the Archivist) can replace a value that contained our edits. If our merged copy holds
+      // anything the stored value lacks, write it back. The copy was merged only from this layer's
+      // own records, so this never copies content into a layer it did not come from.
+      const m = slot.card;
+      if (had && m && !(m.deleted && val.deleted) && this.canWriteBack() && cardFingerprint(m) !== cardFingerprint(val)) {
+        this.queueWriteBack(layerId, key, () => this.cardCopies.get(cardId)?.get(layerId)?.card);
       }
+      if (this.resolveCard(cardId)) changed = true;
+    } else if (key.startsWith("move:")) {
+      // "This card was moved into this layer from layer `from`", written by the mover's canvas.
+      const cardId = String(key.slice(5));
+      if (val.to !== layerId || typeof val.from !== "string" || !Array.isArray(val.clock)) return false;
+      const slot = this.cardSlot(cardId, layerId);
+      slot.move = { from: val.from, clock: val.clock, writer: this.mode === "mock" ? (val.by || null) : (meta.writer || null) };
+      if (this.resolveCard(cardId)) changed = true;
     } else if (key.startsWith("edge:")) {
       const edgeId = String(val.id || key.slice(5));
       val.id = edgeId;
-      val.layerId = val.layerId || layerId;
+      // Edges never move between layers, so a record for an edge held in another layer is either a
+      // forgery or an ID collision: it never replaces the edge we have (and never merges into it).
+      if (val.layerId && val.layerId !== layerId && !val.deleted) return false;
+      val.layerId = layerId;
       const existing = this.edges.get(edgeId);
+      if (existing && existing.layerId !== layerId) return false;
       const r = mergeGenericCRDT(existing, val);
       if (r.changed || !existing) {
         this.edges.set(edgeId, r.merged);
         changed = true;
-      } else if (existing.layerId === layerId && this.canWriteBack() && stableStringify(existing) !== stableStringify(val)) {
+      } else if (this.canWriteBack() && stableStringify(existing) !== stableStringify(val)) {
         // Our edge version wins but the store holds an older one: write ours back.
         this.queueWriteBack(layerId, key, () => this.edges.get(edgeId));
       }
@@ -2522,6 +2620,85 @@ const app = {
       }
     }
     document.getElementById("rail-clock").textContent = String(this.lamport);
+    return changed;
+  },
+
+  /* ---------- WHICH LAYER A CARD LIVES IN (#12) ---------- */
+  cardSlot(cardId, layerId) {
+    let copies = this.cardCopies.get(cardId);
+    if (!copies) { copies = new Map(); this.cardCopies.set(cardId, copies); }
+    let slot = copies.get(layerId);
+    if (!slot) { slot = {}; copies.set(layerId, slot); }
+    return slot;
+  },
+
+  /* May the copy held in a layer take the card away from `fromLayer`? Only with a move record whose
+   * daemon-verified writer is a member of `fromLayer`, made for exactly this copy's layer clock.
+   * Mock mode has no verified writers (every tab is the same person), so any recorded move counts. */
+  mayTakeCardFrom(slot, fromLayer) {
+    const mv = slot.move;
+    if (!mv || mv.from !== fromLayer || compareClock(mv.clock, cardLayerClock(slot.card)) !== 0) return false;
+    return this.mode === "mock" || (!!mv.writer && this.isLayerMember(fromLayer, mv.writer));
+  },
+
+  /* Show the right copy of a card. Order-independent: the answer depends only on the copies held
+   * (and on member lists), never on the order records arrived in. Returns true when it changed.
+   *  - IDs that name their creation layer: a copy counts if it holds a valid move record, or if it is
+   *    in the creation layer and no counting copy elsewhere is older (so a card moved away can't be
+   *    pulled back by a newer forged copy in its first layer). Show the newest copy that counts.
+   *  - Older IDs: show the newest copy that may displace every older live copy. */
+  resolveCard(cardId) {
+    const copies = this.cardCopies.get(cardId);
+    const list = copies ? [...copies.entries()].filter(([, s]) => s.card).map(([layerId, s]) => ({ layerId, s })) : [];
+    if (!list.length) return this.cards.delete(cardId);
+    list.sort((a, b) => compareClock(cardLayerClock(b.s.card), cardLayerClock(a.s.card)) || (a.layerId < b.layerId ? -1 : a.layerId > b.layerId ? 1 : 0));
+    let win;
+    if (CARD_ORIGIN_RE.test(cardId)) {
+      const counts = new Set();
+      let movedCopySeen = false;
+      for (const x of list.slice().reverse()) { // oldest first
+        const origin = cardCreatedIn(cardId, x.layerId);
+        const moved = !!x.s.move && this.mayTakeCardFrom(x.s, x.s.move.from);
+        if (moved || (origin && !movedCopySeen)) { counts.add(x); if (!origin) movedCopySeen = true; }
+      }
+      win = list.findIndex(x => counts.has(x));
+      if (win < 0) win = 0; // nothing verifiable (e.g. we are not in the layers involved): newest
+    } else {
+      win = list.length - 1;
+      for (let i = 0; i < list.length; i++) {
+        if (list.slice(i + 1).every(o => o.s.card.deleted || this.mayTakeCardFrom(list[i].s, o.layerId))) { win = i; break; }
+      }
+    }
+    const chosen = list[win].s.card;
+    // Live copies left behind in layers the card was legitimately moved out of (an old-layer-only
+    // member edited it while it moved): replace them with content-free tombstones, as before.
+    if (this.canWriteBack()) {
+      for (const o of list.slice(win + 1)) {
+        if (!o.s.card.deleted && this.mayTakeCardFrom(list[win].s, o.layerId)) {
+          this.queueWriteBack(o.layerId, `card:${cardId}`, () => this.makeCardTombstone(cardId, o.layerId));
+        }
+      }
+    }
+    if (this.cards.get(cardId) === chosen) return false;
+    this.cards.set(cardId, chosen);
+    return true;
+  },
+
+  resolveAllCards() {
+    let changed = false;
+    for (const [id, copies] of this.cardCopies) if (copies.size > 1 && this.resolveCard(id)) changed = true;
+    return changed;
+  },
+
+  /* Records held back because their clocks were ahead of real time: apply those now due. */
+  retryDeferredKV() {
+    const now = Date.now();
+    let changed = false;
+    for (const [k, d] of [...this.deferredKV]) {
+      if (d.at > now) continue;
+      this.deferredKV.delete(k);
+      if (this.applyRemoteKV(d.layerId, d.key, d.val, d.meta)) changed = true;
+    }
     return changed;
   },
 
@@ -2609,9 +2786,11 @@ const app = {
     for (const item of pending) {
       let toWrite = item.value;
       if (item.key.startsWith("card:")) {
-        const latest = this.cards.get(item.value.id);
-        toWrite = latest ? mergeCardCRDT(latest, item.value).merged : item.value;
-        this.cards.set(toWrite.id, toWrite);
+        // Merge with this layer's own copy only (#12: content never crosses layers).
+        const slot = this.cardSlot(item.value.id, item.layerId);
+        toWrite = slot.card ? mergeCardCRDT(slot.card, item.value).merged : item.value;
+        slot.card = toWrite;
+        this.resolveCard(toWrite.id);
       } else if (item.key.startsWith("edge:")) {
         const latest = this.edges.get(item.value.id);
         toWrite = latest ? mergeGenericCRDT(latest, item.value).merged : item.value;
@@ -2784,7 +2963,7 @@ const app = {
     for (const f of CARD_MERGE_FIELDS) fieldClocks[f] = clk;
 
     const card = {
-      id: uid("crd"),
+      id: newCardId(layerId),
       layerId,
       type: ct.id,
       title: overrides.title || `New ${ct.label}`,
@@ -2807,6 +2986,7 @@ const app = {
       deleted: false
     };
 
+    this.cardSlot(card.id, layerId).card = card;
     this.cards.set(card.id, card);
     this.persistKV(layerId, `card:${card.id}`, card);
     this.selectCard(card.id);
@@ -2846,26 +3026,34 @@ const app = {
     card.updatedBy = this.agentId;
     card.authorName = this.displayName;
 
-    // Moving a card to another group layer. Both copies share the card ID, so peers who are in
-    // both groups merge them into one card. The tombstone left in the old layer therefore must:
-    //   - carry NO content (it would copy the card into the layer it is leaving), and
-    //   - never beat the live copy: every field clock is zero except `deleted` (= clk), while the
-    //     live copy's layerId/deleted are re-stamped with a strictly later clock (liveClk).
-    // Result, in any arrival order: members of both layers keep the card in the new layer;
-    // members of only the old layer see it deleted.
-    let tomb = null;
+    // Moving a card to another group layer. Both layers' stores then hold a record with the card's
+    // ID. The tombstone left in the old layer carries NO content and only a `deleted` clock, and the
+    // live copy's layerId/deleted are re-stamped with a strictly later clock (liveClk). Beside the
+    // live copy we write a `move:<id>` record: peers accept the move only because its (daemon-
+    // verified) writer is a member of the layer the card left (#12). Result, in any arrival order:
+    // members of both layers see the card in the new layer; members of only the old layer see it
+    // deleted; and nobody outside the old layer can pull a card out of it.
+    let tomb = null, move = null;
     if (patch.layerId !== undefined && patch.layerId !== oldLayer) {
       const liveClk = this.nextClock();
       card.deleted = false;
-      card.fieldClocks.layerId = liveClk;
-      card.fieldClocks.deleted = liveClk;
+      // Every field is re-stamped: the moved card's content must outrank the erasure its own (or any
+      // earlier) tombstone left in a layer it may later be moved back into.
+      for (const f of CARD_MERGE_FIELDS) card.fieldClocks[f] = liveClk;
       card.lamport = liveClk[0];
       card.updatedAt = liveClk[1];
       tomb = this.makeCardTombstone(card.id, oldLayer, clk);
+      move = { id: card.id, from: oldLayer, to: card.layerId, clock: liveClk, by: this.agentId, lamport: liveClk[0], updatedAt: liveClk[1], updatedBy: this.agentId };
+      this.cardSlot(card.id, oldLayer).card = tomb;
+      const slot = this.cardSlot(card.id, card.layerId);
+      slot.card = card;
+      slot.move = { from: oldLayer, clock: liveClk, writer: this.agentId };
+      this.resolveCard(card.id);
     }
 
     if (persist) {
       if (tomb) this.persistKV(oldLayer, `card:${card.id}`, tomb);
+      if (move) this.persistKV(card.layerId, `move:${card.id}`, move);
       this.persistKV(card.layerId, `card:${card.id}`, card);
     }
     if (render) this.renderAll();
@@ -4787,6 +4975,7 @@ const app = {
     try {
       await this.client.leaveGroup(groupId);
       this.layers = this.layers.filter(l => l.groupId !== groupId);
+      for (const [id, copies] of this.cardCopies) { if (copies.delete(groupId)) this.resolveCard(id); }
       for (const [id, c] of this.cards.entries()) if (c.layerId === groupId) this.cards.delete(id);
       for (const [id, e] of this.edges.entries()) if (e.layerId === groupId) this.edges.delete(id);
       if (this.activeWriteLayerId === groupId) {
